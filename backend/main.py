@@ -96,9 +96,58 @@ search_index = FuzzySearchIndex(db)
 initial_ip = db.get_setting("piano_ip", DEFAULT_PIANO_IP) or DEFAULT_PIANO_IP
 
 
+_auto_index_task: Optional[asyncio.Task] = None
+
+
+async def _auto_finish_pending_uploads() -> None:
+    """Automatically index any songs uploaded while the piano was playing as soon as playback stops/pauses."""
+    try:
+        await asyncio.sleep(0.8)
+        if piano.state.playback_status == "play":
+            return
+        if not _pending_upload_state.get("pending_refresh"):
+            return
+        files = list(_pending_upload_state.get("pending_files", []))
+        pl_id = _pending_upload_state.get("pending_playlist_id")
+        await _finish_upload_and_index(files, pl_id, stop_if_playing=False)
+    except Exception:
+        pass
+
+
+async def _resolve_all_pending_youtube_jobs() -> int:
+    """Match all completed YouTube jobs without a song_uid against the synced network DB, enrich them, and clear stale messages."""
+    loop = asyncio.get_running_loop()
+    resolved = 0
+    _pending_upload_state["pending_youtube_jobs"] = []
+    for job in list(yt_mgr.jobs.values()):
+        if job.get("status") != "done" or not job.get("midi_filename"):
+            continue
+        if job.get("song_uid") and not job.get("needs_index"):
+            continue
+        yt_song = await _lookup_network_song_by_filename(job["midi_filename"])
+        if yt_song:
+            await loop.run_in_executor(None, _enrich_youtube_song_in_db, yt_song["uid"], job)
+            await loop.run_in_executor(None, _add_song_to_youtube_playlists, yt_song["uid"], job.get("playlist_id"))
+            job["song_uid"] = yt_song["uid"]
+            job["needs_index"] = False
+            job["message"] = f"Ready to play on your Disklavier! ({job['midi_filename']})"
+            await yt_mgr._emit(job)
+            resolved += 1
+    if resolved:
+        yt_mgr._save_jobs()
+    return resolved
+
+
 async def _on_state_change(state_dict: Dict[str, Any]) -> None:
+    global _auto_index_task
     enriched = _enrich_piano_state(state_dict)
     await hub.broadcast("state", enriched)
+    if (
+        state_dict.get("playback_status") != "play"
+        and _pending_upload_state.get("pending_refresh")
+        and (_auto_index_task is None or _auto_index_task.done())
+    ):
+        _auto_index_task = asyncio.create_task(_auto_finish_pending_uploads())
 
 
 async def _on_sync_progress(status: Dict[str, Any]) -> None:
@@ -960,17 +1009,30 @@ async def youtube_status():
             if song:
                 uid = song["uid"]
                 j["song_uid"] = uid
+                j["needs_index"] = False
+                if "finish indexing" in (j.get("message") or "").lower() or "piano was playing" in (j.get("message") or "").lower() or "will index automatically" in (j.get("message") or "").lower():
+                    j["message"] = f"Ready to play on your Disklavier! ({j['midi_filename']})"
                 if j["id"] in yt_mgr.jobs:
                     yt_mgr.jobs[j["id"]]["song_uid"] = uid
+                    yt_mgr.jobs[j["id"]]["needs_index"] = False
+                    yt_mgr.jobs[j["id"]]["message"] = j["message"]
                     yt_mgr._save_jobs()
                 await loop.run_in_executor(None, _enrich_youtube_song_in_db, uid, j)
                 await loop.run_in_executor(None, _add_song_to_youtube_playlists, uid, j.get("playlist_id"))
                 backfilled = True
-        elif uid and j.get("duration_sec"):
-            song = db.get_song_by_uid(uid)
-            if song and (song.get("duration_ms") or 0) <= 0:
-                await loop.run_in_executor(None, _enrich_youtube_song_in_db, uid, j)
-                backfilled = True
+        elif uid:
+            if j.get("needs_index") or "finish indexing" in (j.get("message") or "").lower() or "piano was playing" in (j.get("message") or "").lower():
+                j["needs_index"] = False
+                j["message"] = f"Ready to play on your Disklavier! ({j.get('midi_filename') or ''})"
+                if j["id"] in yt_mgr.jobs:
+                    yt_mgr.jobs[j["id"]]["needs_index"] = False
+                    yt_mgr.jobs[j["id"]]["message"] = j["message"]
+                    yt_mgr._save_jobs()
+            if j.get("duration_sec"):
+                song = db.get_song_by_uid(uid)
+                if song and (song.get("duration_ms") or 0) <= 0:
+                    await loop.run_in_executor(None, _enrich_youtube_song_in_db, uid, j)
+                    backfilled = True
     if backfilled:
         await loop.run_in_executor(None, search_index.refresh)
         await hub.broadcast("library_updated", db.get_stats())
@@ -989,16 +1051,28 @@ async def youtube_sync_job(job_id: str):
     job = yt_mgr.jobs.get(job_id)
     if not job:
         raise HTTPException(404, "Job not found")
+    # If the user explicitly clicked Play on an unindexed song while another song is playing,
+    # stop playback briefly so the Mark IV allows <refresh_db source_id="network" />.
+    if piano.state.playback_status == "play":
+        await piano.stop()
+        await asyncio.sleep(0.7)
     song = await _sync_network_source_now(job.get("target_folder", ""), job.get("midi_filename", ""))
+    _pending_upload_state["pending_refresh"] = False
+    _pending_upload_state["pending_files"] = []
+    _pending_upload_state["pending_playlist_id"] = None
+    await _resolve_all_pending_youtube_jobs()
     if song:
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, _enrich_youtube_song_in_db, song["uid"], job)
         await loop.run_in_executor(None, _add_song_to_youtube_playlists, song["uid"], job.get("playlist_id"))
-        await loop.run_in_executor(None, search_index.refresh)
-        await hub.broadcast("library_updated", db.get_stats())
         job["song_uid"] = song["uid"]
         job["needs_index"] = False
+        job["message"] = f"Ready to play on your Disklavier! ({job.get('midi_filename') or ''})"
+        yt_mgr._save_jobs()
         await yt_mgr._emit(job)
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(None, search_index.refresh)
+    await hub.broadcast("library_updated", db.get_stats())
     return {"ok": bool(song), "song_uid": song["uid"] if song else "", "job": yt_mgr._serialize_job(job)}
 
 
@@ -1201,19 +1275,8 @@ async def _finalize_network_index(
 
     await loop.run_in_executor(None, enrich_network_songs_from_curated, db)
 
-    # Enrich and add any pending YouTube jobs to 'Added from YouTube' (plus optional user playlist)
-    pending_yt_ids = list(_pending_upload_state.pop("pending_youtube_jobs", []))
-    for jid in pending_yt_ids:
-        job = yt_mgr.jobs.get(jid)
-        if not job or not job.get("midi_filename"):
-            continue
-        yt_song = await _lookup_network_song_by_filename(job["midi_filename"])
-        if yt_song:
-            await loop.run_in_executor(None, _enrich_youtube_song_in_db, yt_song["uid"], job)
-            await loop.run_in_executor(None, _add_song_to_youtube_playlists, yt_song["uid"], job.get("playlist_id"))
-            job["song_uid"] = yt_song["uid"]
-            job["needs_index"] = False
-            await yt_mgr._emit(job)
+    # Enrich and add ALL pending YouTube jobs to 'Added from YouTube' (plus optional user playlist)
+    await _resolve_all_pending_youtube_jobs()
 
     # Locate newly synced songs by filename and persist parsed MIDI durations
     durations_map: Dict[str, int] = dict(_pending_upload_state.get("pending_durations", {}))

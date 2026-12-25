@@ -882,7 +882,7 @@ class YouTubeIngestManager:
             job["stage"] = "done"
             job["progress"] = 100
             if job["needs_index"]:
-                job["message"] = f"Uploaded ({ym4_path.name}). Piano was playing; click Finish Indexing when ready."
+                job["message"] = "Uploaded to piano! Tap Play to start now, or it will index automatically once the current song ends."
             else:
                 job["message"] = f"Ready to play on your Disklavier! ({ym4_path.name})"
             job["finished_at"] = time.time()

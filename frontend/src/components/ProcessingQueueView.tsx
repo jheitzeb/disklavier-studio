@@ -799,17 +799,7 @@ export const ProcessingQueueView: React.FC<ProcessingQueueViewProps> = ({
                           </button>
                         </>
                       )}
-                      {isDone && !job.song_uid && job.needs_index && (
-                        <button
-                          type="button"
-                          disabled={indexing}
-                          onClick={handleFinishIndex}
-                          className="px-3 py-1.5 rounded-full bg-amber-400 text-zinc-950 font-bold text-xs flex items-center gap-1"
-                        >
-                          <RefreshCw size={12} className={indexing ? 'animate-spin' : ''} /> Index & Play
-                        </button>
-                      )}
-                      {isDone && !job.song_uid && !job.needs_index && (
+                      {isDone && !job.song_uid && (
                         <button
                           type="button"
                           disabled={syncingJobId === job.id}
@@ -821,7 +811,7 @@ export const ProcessingQueueView: React.FC<ProcessingQueueViewProps> = ({
                           ) : (
                             <Play size={12} className="fill-zinc-950" />
                           )}
-                          <span>{syncingJobId === job.id ? 'Syncing...' : 'Sync & Play'}</span>
+                          <span>{syncingJobId === job.id ? 'Loading...' : 'Play'}</span>
                         </button>
                       )}
                       {(isFailed || job.status === 'cancelled') && (
