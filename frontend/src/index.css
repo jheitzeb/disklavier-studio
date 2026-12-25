@@ -7,6 +7,7 @@
     background-color: #121212;
     color: #f4f4f5;
     -webkit-tap-highlight-color: transparent;
+    overscroll-behavior-y: none;
   }
 }
 
@@ -68,6 +69,79 @@ input[type="range"].piano-slider:hover::-webkit-slider-thumb {
 .eq-bar-1 { animation: eq-bar 0.8s ease-in-out infinite; }
 .eq-bar-2 { animation: eq-bar 0.65s ease-in-out 0.2s infinite; }
 .eq-bar-3 { animation: eq-bar 0.9s ease-in-out 0.4s infinite; }
+
+@keyframes heart-pop {
+  0% { transform: scale(1); }
+  35% { transform: scale(1.36); }
+  68% { transform: scale(0.9); }
+  100% { transform: scale(1); }
+}
+.animate-heart-pop {
+  animation: heart-pop 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes sheet-up {
+  from { transform: translateY(100%); opacity: 0.6; }
+  to { transform: translateY(0); opacity: 1; }
+}
+.animate-sheet-up {
+  animation: sheet-up 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes sheet-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.animate-sheet-fade {
+  animation: sheet-fade 0.2s ease-out;
+}
+
+@keyframes track-slide-in-right {
+  0% { transform: translateX(48%); opacity: 0; }
+  100% { transform: translateX(0); opacity: 1; }
+}
+.animate-track-in-right {
+  animation: track-slide-in-right 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes track-slide-in-left {
+  0% { transform: translateX(-48%); opacity: 0; }
+  100% { transform: translateX(0); opacity: 1; }
+}
+.animate-track-in-left {
+  animation: track-slide-in-left 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes toast-pop {
+  0% { transform: translate(-50%, 10px) scale(0.95); opacity: 0; }
+  100% { transform: translate(-50%, 0) scale(1); opacity: 1; }
+}
+.animate-toast-pop {
+  animation: toast-pop 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes live-shimmer {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(260%); }
+}
+.animate-live-shimmer {
+  animation: live-shimmer 2.1s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-heart-pop,
+  .animate-sheet-up,
+  .animate-sheet-fade,
+  .animate-track-in-right,
+  .animate-track-in-left,
+  .animate-toast-pop,
+  .animate-live-shimmer,
+  .eq-bar-1,
+  .eq-bar-2,
+  .eq-bar-3 {
+    animation: none !important;
+  }
+}
 
 .pb-safe {
   padding-bottom: max(0.5rem, env(safe-area-inset-bottom));

@@ -219,6 +219,7 @@ export default function App() {
   const [updateDismissed, setUpdateDismissed] = useState(false)
   const toastTimer = useRef<number | null>(null)
   const mainRef = useRef<HTMLDivElement | null>(null)
+  const desktopSearchRef = useRef<HTMLInputElement | null>(null)
 
   const notify = useCallback((msg: string) => {
     setToast(msg)
@@ -320,7 +321,7 @@ export default function App() {
               prev
                 ? { ...prev, update_available: Boolean(msg.data?.update_available) }
                 : {
-                    version: msg.data?.current_version || 'v1.0.4',
+                    version: msg.data?.current_version || 'v1.0.5',
                     commit: msg.data?.current_commit || '',
                     update_available: Boolean(msg.data?.update_available),
                   }
@@ -501,6 +502,64 @@ export default function App() {
       notify(err?.message || 'Could not play song on piano')
     }
   }
+
+  const handleNextTrack = useCallback(async () => {
+    const upcoming = queue.up_next[0] || (queue.repeat_mode === 'all' ? queue.items[0] : null)
+    triggerPlayPending(upcoming || null)
+    try {
+      await api.next()
+    } catch (err: any) {
+      setPlayPending(false)
+      setOptimisticSong(null)
+      notify(err?.message || 'Could not skip to next track')
+    }
+  }, [queue.up_next, queue.repeat_mode, queue.items, triggerPlayPending, notify])
+
+  const handlePrevTrack = useCallback(async () => {
+    const prevSong =
+      pianoState.time_ms <= 4000 && queue.current_index > 0 ? queue.items[queue.current_index - 1] : null
+    if (prevSong) triggerPlayPending(prevSong)
+    try {
+      await api.prev()
+    } catch (err: any) {
+      setPlayPending(false)
+      setOptimisticSong(null)
+      notify(err?.message || 'Could not go to previous track')
+    }
+  }, [pianoState.time_ms, queue.current_index, queue.items, triggerPlayPending, notify])
+
+  // Spotify desktop keyboard shortcuts: Space (Play/Pause), Cmd+K or / (Search), Cmd+Left/Right (Prev/Next)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      const inInput =
+        target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        if (route.view !== 'search') navigate({ view: 'search' })
+        window.setTimeout(() => desktopSearchRef.current?.focus(), 30)
+        return
+      }
+      if (inInput) return
+      if (e.key === '/') {
+        e.preventDefault()
+        if (route.view !== 'search') navigate({ view: 'search' })
+        window.setTimeout(() => desktopSearchRef.current?.focus(), 30)
+      } else if (e.code === 'Space') {
+        e.preventDefault()
+        if (pianoState.playback_status === 'play') api.pause()
+        else api.play()
+      } else if ((e.metaKey || e.ctrlKey) && e.key === 'ArrowRight') {
+        e.preventDefault()
+        handleNextTrack()
+      } else if ((e.metaKey || e.ctrlKey) && e.key === 'ArrowLeft') {
+        e.preventDefault()
+        handlePrevTrack()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [route.view, navigate, pianoState.playback_status, handleNextTrack, handlePrevTrack])
 
   const handlePlaySongByUid = async (uid: string, label = 'song') => {
     if (uid === currentSongUid) {
@@ -711,13 +770,14 @@ export default function App() {
         {/* Scrollable main canvas — pure app feel, no bloated top bar on mobile! */}
         <main
           ref={mainRef}
-          className="flex-1 overflow-y-auto bg-[#121212] pb-32 md:pb-8"
+          className="flex-1 overflow-y-auto bg-[#121212] pb-40 md:pb-8"
         >
           {/* Desktop compact top bar only */}
           <header className="hidden md:flex sticky top-0 z-20 backdrop-blur-xl bg-[#121212]/85 border-b border-white/6 px-6 py-2.5 items-center gap-3">
             <div className="relative flex-1 max-w-md">
               <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" />
               <input
+                ref={desktopSearchRef}
                 type="text"
                 value={searchQuery}
                 onFocus={() => {
@@ -1036,6 +1096,7 @@ export default function App() {
                               isCurrent={currentSongUid === song.uid}
                               isPlaying={isPlaying}
                               onPlay={handlePlaySingle}
+                              onSwipeQueue={(s) => handleAddToQueue(s, false)}
                               onMore={(s) => openMoreSong(s)}
                             />
                           ))}
@@ -1054,6 +1115,7 @@ export default function App() {
                               isCurrent={currentSongUid === song.uid}
                               isPlaying={isPlaying}
                               onPlay={handlePlaySingle}
+                              onSwipeQueue={(s) => handleAddToQueue(s, false)}
                               onMore={(s) => openMoreSong(s)}
                             />
                           ))}
@@ -1288,6 +1350,7 @@ export default function App() {
                               isCurrent={currentSongUid === song.uid}
                               isPlaying={isPlaying}
                               onPlay={handlePlaySingle}
+                              onSwipeQueue={(s) => handleAddToQueue(s, false)}
                               onMore={(s) => openMoreSong(s)}
                             />
                           ))}
@@ -1512,6 +1575,7 @@ export default function App() {
                               s
                             )
                           }
+                          onSwipeQueue={(s) => handleAddToQueue(s, false)}
                           onMore={(s) => openMoreSong(s)}
                         />
                       ))}
@@ -1650,6 +1714,7 @@ export default function App() {
                               s
                             )
                           }
+                          onSwipeQueue={(s) => handleAddToQueue(s, false)}
                           onMore={(s) => openMoreSong(s)}
                         />
                       ))}
@@ -1851,6 +1916,7 @@ export default function App() {
                               s
                             )
                           }
+                          onSwipeQueue={(s) => handleAddToQueue(s, false)}
                           onMore={(s) => openMoreSong(s)}
                         />
                       ))}
@@ -1962,6 +2028,7 @@ export default function App() {
                 onDeleted={() => navigate({ view: 'playlists' })}
                 onChanged={refreshHomeAndPlaylists}
                 onPlayContext={handlePlayContext}
+                onSwipeQueue={(s) => handleAddToQueue(s, false)}
                 onMoreSong={openMoreSong}
                 onNotify={notify}
               />
@@ -2024,6 +2091,7 @@ export default function App() {
                         onPlay={(s) =>
                           handlePlayContext({ context_type: 'favorites', start_song_uid: s.uid }, s)
                         }
+                        onSwipeQueue={(s) => handleAddToQueue(s, false)}
                         onMore={(s) => openMoreSong(s)}
                       />
                     ))}
@@ -2172,6 +2240,8 @@ export default function App() {
         queue={queue}
         loading={playPending}
         optimisticSong={optimisticSong}
+        onNext={handleNextTrack}
+        onPrev={handlePrevTrack}
         onOpenControls={() => navigate({ view: 'controls' })}
         onOpenQueue={() => navigate({ view: 'queue' })}
         onToggleFavorite={handleToggleFavorite}
@@ -2264,8 +2334,8 @@ export default function App() {
       )}
 
       {toast && (
-        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 px-3.5 py-2 rounded-full bg-emerald-500 text-zinc-950 font-bold text-xs shadow-2xl flex items-center gap-1.5 max-w-[90vw] truncate">
-          <Radio size={13} className="shrink-0" />
+        <div className="fixed bottom-[122px] md:bottom-[92px] left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-white text-zinc-950 font-semibold text-xs shadow-2xl flex items-center gap-1.5 max-w-[90vw] truncate animate-toast-pop">
+          <Radio size={13} className="shrink-0 text-emerald-600" />
           <span className="truncate">{toast}</span>
         </div>
       )}

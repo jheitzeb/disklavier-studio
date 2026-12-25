@@ -37,6 +37,7 @@ interface PlaylistDetailViewProps {
     },
     clickedSong?: Song
   ) => void
+  onSwipeQueue?: (song: Song) => void
   onMoreSong: (
     song: Song,
     playlistActions?: { onMoveUp?: () => void; onMoveDown?: () => void; onRemove?: () => void }
@@ -52,6 +53,7 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
   onDeleted,
   onChanged,
   onPlayContext,
+  onSwipeQueue,
   onMoreSong,
   onNotify,
 }) => {
@@ -278,38 +280,40 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
           </div>
         </div>
 
-        {/* Tight Spotify-style control bar: secondary actions left, Shuffle + green circular Play right */}
-        <div className="flex items-center justify-between mt-3.5">
-          <div className="flex items-center gap-2">
+        {/* Tight Spotify-style control bar: crisp single-line secondary pills left, Shuffle + green circular Play right */}
+        <div className="flex items-center justify-between gap-2 mt-3.5">
+          <div className="flex items-center gap-1.5 min-w-0 overflow-x-auto no-scrollbar py-0.5">
             <button
               type="button"
               onClick={() => setEditOrder((v) => !v)}
-              className={`px-3 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1.5 border transition-colors ${
+              className={`px-2.5 sm:px-3 py-1.5 rounded-full text-[11px] sm:text-xs font-semibold flex items-center gap-1 border whitespace-nowrap shrink-0 transition-colors ${
                 editOrder
                   ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
                   : 'bg-white/8 border-white/10 text-zinc-200 hover:bg-white/14'
               }`}
             >
-              <ArrowUpDown size={13} /> {editOrder ? 'Done' : 'Edit'}
+              <ArrowUpDown size={12} /> {editOrder ? 'Done' : 'Edit'}
             </button>
             <button
               type="button"
               disabled={savingToPiano || songs.length === 0}
               onClick={handleSaveToPiano}
-              className="px-3 py-1.5 rounded-full bg-white/8 hover:bg-white/14 disabled:opacity-40 border border-white/10 text-zinc-200 text-xs font-semibold flex items-center gap-1.5"
+              className="px-2.5 sm:px-3 py-1.5 rounded-full bg-white/8 hover:bg-white/14 disabled:opacity-40 border border-white/10 text-zinc-200 text-[11px] sm:text-xs font-semibold flex items-center gap-1 whitespace-nowrap shrink-0"
             >
-              <UploadCloud size={13} /> {savingToPiano ? 'Saving...' : 'Save to Piano'}
+              <UploadCloud size={12} />
+              <span className="sm:hidden">{savingToPiano ? 'Saving...' : 'Save'}</span>
+              <span className="hidden sm:inline">{savingToPiano ? 'Saving...' : 'Save to Piano'}</span>
             </button>
             <button
               type="button"
               onClick={() => addSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
-              className="px-3 py-1.5 rounded-full bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/35 text-emerald-300 text-xs font-semibold flex items-center gap-1"
+              className="px-2.5 sm:px-3 py-1.5 rounded-full bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/35 text-emerald-300 text-[11px] sm:text-xs font-semibold flex items-center gap-1 whitespace-nowrap shrink-0"
             >
-              <Plus size={13} /> Add Songs
+              <Plus size={12} /> Add Songs
             </button>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
             <button
               type="button"
               disabled={songs.length === 0}
@@ -367,6 +371,7 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
                   s
                 )
               }
+              onSwipeQueue={onSwipeQueue}
               onMore={(s) =>
                 onMoreSong(s, {
                   onMoveUp: idx > 0 ? () => handleMove(idx, -1) : undefined,

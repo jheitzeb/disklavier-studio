@@ -24,7 +24,7 @@ APP_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _load_build_info() -> Dict[str, str]:
-    info = {"version": "v1.0.4", "commit": "dev", "built_at": ""}
+    info = {"version": "v1.0.5", "commit": "dev", "built_at": ""}
     try:
         from . import _build_info  # type: ignore
 
@@ -330,6 +330,9 @@ sleep 1.2
 pkill -f "Disklavier Studio.app/Contents/MacOS/Disklavier Studio" 2>/dev/null || true
 pkill -f "backend.serve" 2>/dev/null || true
 sleep 1.0
+pkill -9 -f "Disklavier Studio.app/Contents/MacOS/Disklavier Studio" 2>/dev/null || true
+pkill -9 -f "backend.serve" 2>/dev/null || true
+sleep 0.4
 rm -rf "/Applications/Disklavier Studio.app"
 ditto "{staged_app}" "/Applications/Disklavier Studio.app"
 xattr -dr com.apple.quarantine "/Applications/Disklavier Studio.app" 2>/dev/null || true

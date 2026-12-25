@@ -22,7 +22,7 @@ import {
 } from 'lucide-react'
 import type { PianoState, QueueState, Song } from '../types'
 import { api, formatDuration } from '../api'
-import { Artwork } from './Artwork'
+import { Artwork, GENRE_COLORS } from './Artwork'
 
 // Perceptual curve for Mark IV acoustic mode so the quiet evening range (0..20)
 // gets ~35% of the slider travel instead of being crammed into the first few pixels.
@@ -43,6 +43,8 @@ interface NowPlayingBarProps {
   queue: QueueState
   loading?: boolean
   optimisticSong?: Song | null
+  onNext?: () => void
+  onPrev?: () => void
   onOpenControls: () => void
   onOpenQueue: () => void
   onToggleFavorite: (song: Song) => void
@@ -57,6 +59,8 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
   queue,
   loading = false,
   optimisticSong = null,
+  onNext,
+  onPrev,
   onOpenControls,
   onOpenQueue,
   onToggleFavorite,
@@ -71,9 +75,210 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
   const [localVol, setLocalVol] = useState(
     state.quiet_mode === 'quiet' ? state.volumes.main_quiet : state.volumes.main_acoustic
   )
+  const [heartPop, setHeartPop] = useState(false)
+  // Mobile mini-player swipe-to-skip & swipe-up-to-expand state
+  const [miniDx, setMiniDx] = useState(0)
+  const [miniExiting, setMiniExiting] = useState<'left' | 'right' | null>(null)
+  const [trackEnterDir, setTrackEnterDir] = useState<'left' | 'right' | null>(null)
+  // Expanded sheet drag-to-dismiss & album-art swipe-to-skip state
+  const [sheetDy, setSheetDy] = useState(0)
+  const [artDx, setArtDx] = useState(0)
+  const [artExiting, setArtExiting] = useState<'left' | 'right' | null>(null)
+
+  const miniTouch = useRef<{ x: number; y: number; t: number; axis: 'x' | 'y' | null; swiped: boolean }>({
+    x: 0,
+    y: 0,
+    t: 0,
+    axis: null,
+    swiped: false,
+  })
+  const sheetTouch = useRef<{ x: number; y: number; axis: 'x' | 'y' | null }>({ x: 0, y: 0, axis: null })
+  const artTouch = useRef<{ x: number; y: number; t: number; axis: 'x' | 'y' | null }>({
+    x: 0,
+    y: 0,
+    t: 0,
+    axis: null,
+  })
   const volTimer = useRef<number | null>(null)
   const volGuardUntil = useRef<number>(0)
   const seekGuardUntil = useRef<number>(0)
+
+  const triggerNext = () => {
+    if (onNext) onNext()
+    else api.next()
+  }
+  const triggerPrev = () => {
+    if (onPrev) onPrev()
+    else api.prev()
+  }
+
+  const handleLikeClick = (song: Song) => {
+    if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+      try { navigator.vibrate(10) } catch { /* ignore */ }
+    }
+    setHeartPop(true)
+    window.setTimeout(() => setHeartPop(false), 340)
+    onToggleFavorite(song)
+  }
+
+  useEffect(() => {
+    if (!expanded) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setExpanded(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [expanded])
+
+  const triggerTrackEnter = (dir: 'left' | 'right') => {
+    setTrackEnterDir(dir)
+    window.setTimeout(() => setTrackEnterDir(null), 300)
+  }
+
+  // Mini bar touch handlers (Spotify mobile horizontal swipe to skip + swipe up to expand)
+  const onMiniTouchStart = (e: React.TouchEvent) => {
+    if (e.touches.length !== 1) return
+    const t = e.touches[0]
+    miniTouch.current = { x: t.clientX, y: t.clientY, t: Date.now(), axis: null, swiped: false }
+  }
+  const onMiniTouchMove = (e: React.TouchEvent) => {
+    if (e.touches.length !== 1) return
+    const t = e.touches[0]
+    const dx = t.clientX - miniTouch.current.x
+    const dy = t.clientY - miniTouch.current.y
+    if (!miniTouch.current.axis) {
+      if (Math.abs(dx) > 9 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+        miniTouch.current.axis = 'x'
+        miniTouch.current.swiped = true
+      } else if (Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx) * 1.2) {
+        miniTouch.current.axis = 'y'
+        if (dy < -16) miniTouch.current.swiped = true
+      }
+    }
+    if (miniTouch.current.axis === 'x') {
+      setMiniDx(Math.max(-150, Math.min(150, dx * 0.92)))
+    }
+  }
+  const onMiniTouchEnd = (e: React.TouchEvent) => {
+    const endTouch = e.changedTouches[0]
+    const dx = endTouch ? endTouch.clientX - miniTouch.current.x : miniDx
+    const dy = endTouch ? endTouch.clientY - miniTouch.current.y : 0
+    const elapsed = Math.max(1, Date.now() - miniTouch.current.t)
+    const velocity = Math.abs(dx) / elapsed
+
+    if (miniTouch.current.axis === 'y' && dy < -34) {
+      setExpanded(true)
+      setMiniDx(0)
+      return
+    }
+
+    if (miniTouch.current.axis === 'x') {
+      const goNext = miniDx < -52 || (dx < -28 && velocity > 0.35)
+      const goPrev = miniDx > 52 || (dx > 28 && velocity > 0.35)
+      if (goNext) {
+        try { navigator.vibrate?.(12) } catch { /* ignore */ }
+        setMiniExiting('left')
+        window.setTimeout(() => {
+          triggerNext()
+          setMiniExiting(null)
+          setMiniDx(0)
+          triggerTrackEnter('right')
+        }, 165)
+        return
+      }
+      if (goPrev) {
+        try { navigator.vibrate?.(12) } catch { /* ignore */ }
+        setMiniExiting('right')
+        window.setTimeout(() => {
+          triggerPrev()
+          setMiniExiting(null)
+          setMiniDx(0)
+          triggerTrackEnter('left')
+        }, 165)
+        return
+      }
+    }
+    setMiniDx(0)
+  }
+
+  // Expanded sheet drag-down-to-dismiss
+  const onSheetTouchStart = (e: React.TouchEvent) => {
+    if (e.touches.length !== 1) return
+    const target = e.target as HTMLElement
+    if (target.closest('input[type="range"]')) return
+    sheetTouch.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, axis: null }
+  }
+  const onSheetTouchMove = (e: React.TouchEvent) => {
+    if (e.touches.length !== 1 || !sheetTouch.current.y) return
+    const dx = e.touches[0].clientX - sheetTouch.current.x
+    const dy = e.touches[0].clientY - sheetTouch.current.y
+    if (!sheetTouch.current.axis) {
+      if (dy > 14 && dy > Math.abs(dx) * 1.4) {
+        sheetTouch.current.axis = 'y'
+      } else if (Math.abs(dx) > 14) {
+        sheetTouch.current.axis = 'x'
+      }
+    }
+    if (sheetTouch.current.axis === 'y' && dy > 0) {
+      setSheetDy(Math.min(280, dy * 0.85))
+    }
+  }
+  const onSheetTouchEnd = () => {
+    if (sheetDy > 88) {
+      setExpanded(false)
+    }
+    setSheetDy(0)
+    sheetTouch.current = { x: 0, y: 0, axis: null }
+  }
+
+  // Expanded album artwork swipe left/right to skip
+  const onArtTouchStart = (e: React.TouchEvent) => {
+    if (e.touches.length !== 1) return
+    artTouch.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: Date.now(), axis: null }
+  }
+  const onArtTouchMove = (e: React.TouchEvent) => {
+    if (e.touches.length !== 1) return
+    const dx = e.touches[0].clientX - artTouch.current.x
+    const dy = e.touches[0].clientY - artTouch.current.y
+    if (!artTouch.current.axis && Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+      artTouch.current.axis = 'x'
+    }
+    if (artTouch.current.axis === 'x') {
+      e.stopPropagation()
+      setArtDx(Math.max(-180, Math.min(180, dx * 0.9)))
+    }
+  }
+  const onArtTouchEnd = (e: React.TouchEvent) => {
+    if (artTouch.current.axis !== 'x') {
+      setArtDx(0)
+      return
+    }
+    e.stopPropagation()
+    const endX = e.changedTouches[0]?.clientX ?? artTouch.current.x
+    const dx = endX - artTouch.current.x
+    const velocity = Math.abs(dx) / Math.max(1, Date.now() - artTouch.current.t)
+    if (artDx < -58 || (dx < -30 && velocity > 0.35)) {
+      try { navigator.vibrate?.(12) } catch { /* ignore */ }
+      setArtExiting('left')
+      window.setTimeout(() => {
+        triggerNext()
+        setArtExiting(null)
+        setArtDx(0)
+        triggerTrackEnter('right')
+      }, 170)
+    } else if (artDx > 58 || (dx > 30 && velocity > 0.35)) {
+      try { navigator.vibrate?.(12) } catch { /* ignore */ }
+      setArtExiting('right')
+      window.setTimeout(() => {
+        triggerPrev()
+        setArtExiting(null)
+        setArtDx(0)
+        triggerTrackEnter('left')
+      }, 170)
+    } else {
+      setArtDx(0)
+    }
+  }
 
   const isPlaying = !optimisticSong && state.playback_status === 'play'
   const isLoading =
@@ -159,22 +364,40 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
   }
 
   const progressPct = duration > 0 ? Math.min(100, (localTime / duration) * 100) : 0
+  const accentColors = GENRE_COLORS[currentSong?.primary_genre || 'piano_solo'] || ['#2c3a4f', '#18202c']
+  const nextQueuedTitle = queue.up_next[0]?.title || ''
 
   return (
     <>
       {/* Full-screen Expanded Now Playing Sheet */}
       {expanded && (
-        <div className="fixed inset-0 z-50 bg-gradient-to-b from-[#1f2630] via-[#121212] to-[#0b0b0d] flex flex-col px-5 pt-4 pb-safe overflow-y-auto">
+        <div
+          onTouchStart={onSheetTouchStart}
+          onTouchMove={onSheetTouchMove}
+          onTouchEnd={onSheetTouchEnd}
+          className="fixed inset-0 z-50 flex flex-col px-5 pt-2.5 pb-safe overflow-y-auto animate-sheet-up transition-[background] duration-500"
+          style={{
+            background: `linear-gradient(180deg, ${accentColors[0]}cc 0%, #14171f 46%, #0b0b0d 100%)`,
+            transform: sheetDy > 0 ? `translateY(${sheetDy}px)` : undefined,
+            transition: sheetDy > 0 ? 'none' : 'transform 0.24s cubic-bezier(0.22, 1, 0.36, 1)',
+            opacity: sheetDy > 0 ? Math.max(0.55, 1 - sheetDy / 360) : 1,
+          }}
+        >
+          {/* Native iOS drag handle */}
+          <div className="flex justify-center pb-2">
+            <div className="w-10 h-1 rounded-full bg-white/25" />
+          </div>
+
           <div className="flex items-center justify-between mb-3">
             <button
               type="button"
               onClick={() => setExpanded(false)}
-              className="p-2 -ml-2 rounded-full text-zinc-300 hover:bg-white/10"
+              className="p-2 -ml-2 rounded-full text-zinc-200 hover:bg-white/10 active:scale-90 transition-transform"
             >
               <ChevronDown size={24} />
             </button>
             <div className="text-center min-w-0 px-2">
-              <div className="text-[10px] uppercase tracking-widest text-zinc-400 font-semibold">
+              <div className="text-[10px] uppercase tracking-widest text-white/60 font-semibold">
                 {state.friendly_name}
               </div>
               <div className="text-xs text-white font-semibold truncate max-w-[210px]">
@@ -187,7 +410,7 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
                 setExpanded(false)
                 onOpenControls()
               }}
-              className="p-2 -mr-2 rounded-full text-zinc-300 hover:bg-white/10"
+              className="p-2 -mr-2 rounded-full text-zinc-200 hover:bg-white/10 active:scale-90 transition-transform"
               title="Sound & Piano Controls"
             >
               <SlidersHorizontal size={19} />
@@ -195,24 +418,46 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
           </div>
 
           <div className="flex-1 flex flex-col items-center justify-center max-w-sm mx-auto w-full gap-4">
-            <Artwork
-              seed={currentSong?.album_title || currentSong?.title || 'Disklavier'}
-              src={currentSong?.artwork_url}
-              resolve={
-                currentSong
-                  ? {
-                      title: currentSong.title,
-                      artist: currentSong.artist,
-                      album: currentSong.album_title,
-                      song_uid: currentSong.uid,
-                    }
-                  : undefined
-              }
-              genre={currentSong?.primary_genre}
-              size="xl"
-              rounded="xl"
-              className="shadow-2xl"
-            />
+            <div
+              onTouchStart={onArtTouchStart}
+              onTouchMove={onArtTouchMove}
+              onTouchEnd={onArtTouchEnd}
+              className={`touch-pan-y select-none ${
+                trackEnterDir === 'right'
+                  ? 'animate-track-in-right'
+                  : trackEnterDir === 'left'
+                  ? 'animate-track-in-left'
+                  : ''
+              }`}
+              style={{
+                transform: artExiting
+                  ? `translateX(${artExiting === 'left' ? '-115%' : '115%'}) rotate(${artExiting === 'left' ? '-6deg' : '6deg'})`
+                  : artDx !== 0
+                  ? `translateX(${artDx}px) rotate(${artDx * 0.03}deg)`
+                  : undefined,
+                opacity: artExiting ? 0 : artDx !== 0 ? Math.max(0.45, 1 - Math.abs(artDx) / 260) : 1,
+                transition: artDx !== 0 && !artExiting ? 'none' : 'transform 0.2s ease-out, opacity 0.2s ease-out',
+              }}
+            >
+              <Artwork
+                seed={currentSong?.album_title || currentSong?.title || 'Disklavier'}
+                src={currentSong?.artwork_url}
+                resolve={
+                  currentSong
+                    ? {
+                        title: currentSong.title,
+                        artist: currentSong.artist,
+                        album: currentSong.album_title,
+                        song_uid: currentSong.uid,
+                      }
+                    : undefined
+                }
+                genre={currentSong?.primary_genre}
+                size="xl"
+                rounded="xl"
+                className="shadow-2xl"
+              />
+            </div>
 
             <div className="w-full flex items-center justify-between gap-2 pt-1">
               <div className="min-w-0 flex-1">
@@ -227,26 +472,29 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
                       onOpenArtist(currentSong.artist)
                     }
                   }}
-                  className="text-sm text-zinc-400 hover:text-white truncate block"
+                  className="text-sm text-zinc-300 hover:text-white truncate block"
                 >
-                  {currentSong?.artist || currentSong?.album_title || 'Pick any song to play'}
+                  {isLoading ? 'Loading on piano...' : currentSong?.artist || currentSong?.album_title || 'Pick any song to play'}
                 </button>
               </div>
               {currentSong && (
                 <div className="flex items-center shrink-0">
                   <button
                     type="button"
-                    onClick={() => onToggleFavorite(currentSong)}
+                    onClick={() => handleLikeClick(currentSong)}
                     className={`p-2 rounded-full ${
-                      currentSong.is_favorite ? 'text-emerald-400' : 'text-zinc-400 hover:text-white'
+                      currentSong.is_favorite ? 'text-emerald-400' : 'text-zinc-300 hover:text-white'
                     }`}
                   >
-                    <Heart size={20} className={currentSong.is_favorite ? 'fill-emerald-400' : ''} />
+                    <Heart
+                      size={20}
+                      className={`${currentSong.is_favorite ? 'fill-emerald-400' : ''} ${heartPop ? 'animate-heart-pop' : ''}`}
+                    />
                   </button>
                   <button
                     type="button"
                     onClick={() => onAddToPlaylist(currentSong)}
-                    className="p-2 rounded-full text-zinc-400 hover:text-white"
+                    className="p-2 rounded-full text-zinc-300 hover:text-white"
                   >
                     <Plus size={20} />
                   </button>
@@ -288,8 +536,8 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => api.prev()}
-                className="p-2.5 rounded-full text-white hover:bg-white/10"
+                onClick={triggerPrev}
+                className="p-2.5 rounded-full text-white hover:bg-white/10 active:scale-90 transition-transform"
               >
                 <SkipBack size={26} className="fill-white" />
               </button>
@@ -308,8 +556,8 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => api.next()}
-                className="p-2.5 rounded-full text-white hover:bg-white/10"
+                onClick={triggerNext}
+                className="p-2.5 rounded-full text-white hover:bg-white/10 active:scale-90 transition-transform"
               >
                 <SkipForward size={26} className="fill-white" />
               </button>
@@ -407,57 +655,121 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
         </div>
       )}
 
-      {/* Tight Spotify-style Mobile Mini Player (sits cleanly above bottom tab bar) */}
+      {/* Tight Spotify-style Mobile Mini Player (swipe left/right to skip, swipe up or tap to expand) */}
       <div className="md:hidden fixed bottom-[54px] inset-x-2 z-40">
         <div
-          onClick={() => setExpanded(true)}
-          className="bg-[#232730]/95 backdrop-blur-xl border border-white/10 rounded-lg shadow-2xl overflow-hidden"
+          onTouchStart={onMiniTouchStart}
+          onTouchMove={onMiniTouchMove}
+          onTouchEnd={onMiniTouchEnd}
+          onClick={() => {
+            if (miniTouch.current.swiped) {
+              miniTouch.current.swiped = false
+              return
+            }
+            setExpanded(true)
+          }}
+          className="relative backdrop-blur-xl border border-white/12 rounded-xl shadow-2xl overflow-hidden select-none touch-pan-y transition-[background] duration-500"
+          style={{
+            background: `linear-gradient(115deg, ${accentColors[0]}d9 0%, #1c2029f2 62%, #181a20f7 100%)`,
+          }}
         >
-          <div className="flex items-center gap-2.5 px-2 py-1.5">
-            <Artwork
-              seed={currentSong?.album_title || currentSong?.title || 'Disklavier'}
-              src={currentSong?.artwork_url}
-              resolve={
-                currentSong
-                  ? {
-                      title: currentSong.title,
-                      artist: currentSong.artist,
-                      album: currentSong.album_title,
-                      song_uid: currentSong.uid,
-                    }
-                  : undefined
-              }
-              genre={currentSong?.primary_genre}
-              size="xs"
-              rounded="sm"
-            />
-            <div className="min-w-0 flex-1">
-              <div className="text-[13px] font-semibold text-white truncate leading-tight">
-                {currentSong?.title || (isLoading ? 'Loading...' : state.connected ? 'Piano Ready' : 'Connecting...')}
+          {/* Directional swipe peek hints (like Spotify mobile) */}
+          {miniDx < -18 && (
+            <div
+              className="pointer-events-none absolute inset-y-0 right-16 flex items-center gap-1.5 text-[11px] font-semibold text-emerald-300 pr-2"
+              style={{ opacity: Math.min(1, (Math.abs(miniDx) - 18) / 40) }}
+            >
+              <span className="truncate max-w-[110px]">{nextQueuedTitle || 'Next track'}</span>
+              <SkipForward size={14} className="fill-emerald-300 shrink-0" />
+            </div>
+          )}
+          {miniDx > 18 && (
+            <div
+              className="pointer-events-none absolute inset-y-0 left-3 flex items-center gap-1.5 text-[11px] font-semibold text-emerald-300"
+              style={{ opacity: Math.min(1, (miniDx - 18) / 40) }}
+            >
+              <SkipBack size={14} className="fill-emerald-300 shrink-0" />
+              <span>Previous</span>
+            </div>
+          )}
+
+          <div className="flex items-center gap-2.5 px-2.5 py-2">
+            {/* Sliding track info area (moves smoothly with finger on horizontal swipe) */}
+            <div
+              className={`flex items-center gap-2.5 min-w-0 flex-1 ${
+                trackEnterDir === 'right'
+                  ? 'animate-track-in-right'
+                  : trackEnterDir === 'left'
+                  ? 'animate-track-in-left'
+                  : ''
+              }`}
+              style={{
+                transform: miniExiting
+                  ? `translateX(${miniExiting === 'left' ? '-115%' : '115%'})`
+                  : miniDx !== 0
+                  ? `translateX(${miniDx}px)`
+                  : undefined,
+                opacity: miniExiting ? 0 : miniDx !== 0 ? Math.max(0.32, 1 - Math.abs(miniDx) / 145) : 1,
+                transition: miniDx !== 0 && !miniExiting ? 'none' : 'transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease',
+              }}
+            >
+              <div className="relative shrink-0">
+                <Artwork
+                  seed={currentSong?.album_title || currentSong?.title || 'Disklavier'}
+                  src={currentSong?.artwork_url}
+                  resolve={
+                    currentSong
+                      ? {
+                          title: currentSong.title,
+                          artist: currentSong.artist,
+                          album: currentSong.album_title,
+                          song_uid: currentSong.uid,
+                        }
+                      : undefined
+                  }
+                  genre={currentSong?.primary_genre}
+                  size="xs"
+                  rounded="sm"
+                />
               </div>
-              <div className="text-[11px] text-zinc-400 truncate leading-tight mt-0.5">
-                {currentSong?.artist || currentSong?.album_title || state.friendly_name}
+              <div className="min-w-0 flex-1">
+                <div className="text-[13px] font-semibold text-white truncate leading-tight">
+                  {currentSong?.title || (isLoading ? 'Loading...' : state.connected ? 'Piano Ready' : 'Connecting...')}
+                </div>
+                <div className="text-[11px] text-white/70 truncate leading-tight mt-0.5 flex items-center gap-1">
+                  {isLoading ? (
+                    <span className="text-emerald-300 font-medium">Loading on piano...</span>
+                  ) : (
+                    <span className="truncate">{currentSong?.artist || currentSong?.album_title || state.friendly_name}</span>
+                  )}
+                </div>
               </div>
             </div>
+
             <div className="flex items-center gap-0.5 shrink-0" onClick={(e) => e.stopPropagation()}>
               {currentSong && (
                 <button
                   type="button"
-                  onClick={() => onToggleFavorite(currentSong)}
-                  className={`p-2 rounded-full ${
-                    currentSong.is_favorite ? 'text-emerald-400' : 'text-zinc-300'
+                  onClick={() => handleLikeClick(currentSong)}
+                  aria-label="Like song"
+                  className={`p-2 rounded-full active:scale-90 transition-transform ${
+                    currentSong.is_favorite ? 'text-emerald-400' : 'text-white/80'
                   }`}
                 >
-                  <Heart size={18} className={currentSong.is_favorite ? 'fill-emerald-400' : ''} />
+                  <Heart
+                    size={18}
+                    className={`${currentSong.is_favorite ? 'fill-emerald-400' : ''} ${heartPop ? 'animate-heart-pop' : ''}`}
+                  />
                 </button>
               )}
               <button
                 type="button"
                 onClick={togglePlayPause}
+                aria-label={isPlaying ? 'Pause' : 'Play'}
                 className="p-2 rounded-full text-white active:scale-90 transition-transform"
               >
                 {isLoading ? (
-                  <Loader2 size={21} className="animate-spin text-emerald-400" />
+                  <Loader2 size={21} className="animate-spin text-emerald-300" />
                 ) : isPlaying ? (
                   <Pause size={21} className="fill-white" />
                 ) : (
@@ -466,8 +778,17 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
               </button>
             </div>
           </div>
-          <div className="h-[2px] bg-white/10 w-full">
-            <div className="h-full bg-white transition-all duration-300" style={{ width: `${progressPct}%` }} />
+
+          {/* Crisp progress hairline (falls back to subtle emerald live shimmer when playing a track without duration) */}
+          <div className="h-[2.5px] bg-white/15 w-full overflow-hidden relative">
+            {duration > 0 ? (
+              <div
+                className="h-full bg-white/95 transition-all duration-300 rounded-r-full"
+                style={{ width: `${progressPct}%` }}
+              />
+            ) : isPlaying ? (
+              <div className="h-full w-2/5 bg-gradient-to-r from-transparent via-emerald-400/90 to-transparent animate-live-shimmer" />
+            ) : null}
           </div>
         </div>
       </div>
@@ -525,12 +846,15 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
           {currentSong && (
             <button
               type="button"
-              onClick={() => onToggleFavorite(currentSong)}
-              className={`p-1.5 rounded-full ${
+              onClick={() => handleLikeClick(currentSong)}
+              className={`p-1.5 rounded-full active:scale-90 transition-transform ${
                 currentSong.is_favorite ? 'text-emerald-400' : 'text-zinc-400 hover:text-white'
               }`}
             >
-              <Heart size={15} className={currentSong.is_favorite ? 'fill-emerald-400' : ''} />
+              <Heart
+                size={15}
+                className={`${currentSong.is_favorite ? 'fill-emerald-400' : ''} ${heartPop ? 'animate-heart-pop' : ''}`}
+              />
             </button>
           )}
         </div>
@@ -544,13 +868,13 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
             >
               <Shuffle size={15} />
             </button>
-            <button type="button" onClick={() => api.prev()} className="p-1 text-zinc-300 hover:text-white">
+            <button type="button" onClick={triggerPrev} className="p-1 text-zinc-300 hover:text-white active:scale-90 transition-transform">
               <SkipBack size={18} className="fill-current" />
             </button>
             <button
               type="button"
               onClick={togglePlayPause}
-              className="w-8 h-8 rounded-full bg-white hover:scale-105 text-zinc-950 flex items-center justify-center transition-transform"
+              className="w-8 h-8 rounded-full bg-white hover:scale-105 active:scale-95 text-zinc-950 flex items-center justify-center transition-transform"
             >
               {isLoading ? (
                 <Loader2 size={16} className="animate-spin text-zinc-950" />
@@ -560,7 +884,7 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
                 <Play size={16} className="fill-zinc-950 ml-0.5" />
               )}
             </button>
-            <button type="button" onClick={() => api.next()} className="p-1 text-zinc-300 hover:text-white">
+            <button type="button" onClick={triggerNext} className="p-1 text-zinc-300 hover:text-white active:scale-90 transition-transform">
               <SkipForward size={18} className="fill-current" />
             </button>
             <button

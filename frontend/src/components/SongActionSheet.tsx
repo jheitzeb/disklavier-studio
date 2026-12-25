@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import {
   Play,
   ListStart,
@@ -45,6 +45,18 @@ export const SongActionSheet: React.FC<SongActionSheetProps> = ({
   onMoveDown,
   onRemoveFromPlaylist,
 }) => {
+  const [dragY, setDragY] = useState(0)
+  const startY = useRef(0)
+
+  useEffect(() => {
+    if (!song) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [song, onClose])
+
   if (!song) return null
 
   const ActionItem: React.FC<{
@@ -70,11 +82,29 @@ export const SongActionSheet: React.FC<SongActionSheetProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center"
+      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center animate-sheet-fade"
       onClick={onClose}
     >
       <div
-        className="w-full sm:max-w-sm bg-[#1c1c1e] border-t sm:border border-white/10 rounded-t-2xl sm:rounded-2xl shadow-2xl overflow-hidden pb-safe"
+        onTouchStart={(e) => {
+          if (e.touches.length === 1) startY.current = e.touches[0].clientY
+        }}
+        onTouchMove={(e) => {
+          if (e.touches.length === 1 && startY.current) {
+            const dy = e.touches[0].clientY - startY.current
+            if (dy > 0) setDragY(Math.min(260, dy * 0.85))
+          }
+        }}
+        onTouchEnd={() => {
+          if (dragY > 75) onClose()
+          setDragY(0)
+          startY.current = 0
+        }}
+        style={{
+          transform: dragY > 0 ? `translateY(${dragY}px)` : undefined,
+          transition: dragY > 0 ? 'none' : 'transform 0.22s cubic-bezier(0.22, 1, 0.36, 1)',
+        }}
+        className="w-full sm:max-w-sm bg-[#1c1c1e] border-t sm:border border-white/10 rounded-t-2xl sm:rounded-2xl shadow-2xl overflow-hidden pb-safe animate-sheet-up"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Drag handle (mobile) */}
