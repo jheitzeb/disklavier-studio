@@ -657,8 +657,8 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
         </div>
       )}
 
-      {/* Tight Spotify-style Mobile Mini Player (swipe left/right to skip, swipe up or tap to expand) */}
-      <div className="md:hidden fixed bottom-[54px] inset-x-2 z-40">
+      {/* Tight Spotify-style Mobile Mini Player (stacked cleanly above bottom tab bar in flex-col — zero overlap!) */}
+      <div className="md:hidden shrink-0 px-2 pt-1.5 pb-1.5 bg-gradient-to-t from-[#0b0b0d] via-[#0b0b0d]/95 to-[#121212] z-30">
         <div
           onTouchStart={onMiniTouchStart}
           onTouchMove={onMiniTouchMove}

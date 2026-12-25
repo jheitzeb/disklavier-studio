@@ -24,7 +24,7 @@ APP_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _load_build_info() -> Dict[str, str]:
-    info = {"version": "v1.0.8", "commit": "dev", "built_at": ""}
+    info = {"version": "v1.0.9", "commit": "dev", "built_at": ""}
     try:
         from . import _build_info  # type: ignore
 

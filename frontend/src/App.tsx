@@ -328,7 +328,7 @@ export default function App() {
               prev
                 ? { ...prev, update_available: Boolean(msg.data?.update_available) }
                 : {
-                    version: msg.data?.current_version || 'v1.0.8',
+                    version: msg.data?.current_version || 'v1.0.9',
                     commit: msg.data?.current_commit || '',
                     update_available: Boolean(msg.data?.update_available),
                   }
@@ -787,7 +787,7 @@ export default function App() {
   ]
 
   return (
-    <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#121212] text-zinc-100">
+    <div className="h-[100dvh] w-screen overflow-hidden flex flex-col bg-[#121212] text-zinc-100">
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {/* Desktop Sidebar */}
         <aside className="hidden md:flex flex-col w-60 bg-[#08080a] border-r border-white/8 shrink-0 p-2.5 gap-2">
@@ -903,10 +903,10 @@ export default function App() {
           </div>
         </aside>
 
-        {/* Scrollable main canvas — pure app feel, no bloated top bar on mobile! */}
+        {/* Scrollable main canvas — ends cleanly above the mobile mini player & tab bar */}
         <main
           ref={mainRef}
-          className="flex-1 overflow-y-auto bg-[#121212] pb-40 md:pb-8"
+          className="flex-1 overflow-y-auto bg-[#121212] pb-6 md:pb-8"
         >
           {/* Desktop compact top bar only */}
           <header className="hidden md:flex sticky top-0 z-20 backdrop-blur-xl bg-[#121212]/85 border-b border-white/6 px-6 py-2.5 items-center gap-3">
@@ -2388,9 +2388,9 @@ export default function App() {
         onNotify={notify}
       />
 
-      {/* Tight Native-Feeling Mobile Bottom Tab Bar */}
-      <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-[#0d0d0f]/95 backdrop-blur-xl border-t border-white/8 pb-safe">
-        <div className="grid grid-cols-5 h-[50px]">
+      {/* Tight Native-Feeling Mobile Bottom Tab Bar (stacked below mini player, never overlapped!) */}
+      <nav className="md:hidden shrink-0 z-30 bg-[#0b0b0d]/98 backdrop-blur-xl border-t border-white/8 pb-safe">
+        <div className="grid grid-cols-5 h-[54px]">
           {[
             { id: 'home', label: 'Home', icon: Home, go: () => navigate({ view: 'home' }) },
             { id: 'search', label: 'Search', icon: Search, go: () => navigate({ view: 'search' }) },
@@ -2557,7 +2557,7 @@ export default function App() {
       )}
 
       {toast && (
-        <div className="fixed bottom-[122px] md:bottom-[92px] left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-white text-zinc-950 font-semibold text-xs shadow-2xl flex items-center gap-1.5 max-w-[90vw] truncate animate-toast-pop">
+        <div className="fixed bottom-[calc(132px+env(safe-area-inset-bottom))] md:bottom-[92px] left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-white text-zinc-950 font-semibold text-xs shadow-2xl flex items-center gap-1.5 max-w-[90vw] truncate animate-toast-pop">
           <Radio size={13} className="shrink-0 text-emerald-600" />
           <span className="truncate">{toast}</span>
         </div>
