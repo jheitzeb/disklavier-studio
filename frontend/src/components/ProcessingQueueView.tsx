@@ -359,7 +359,7 @@ export const ProcessingQueueView: React.FC<ProcessingQueueViewProps> = ({
   }
 
   return (
-    <div className="space-y-5 pb-10 max-w-4xl">
+    <div className="space-y-5 pb-32 sm:pb-12 max-w-4xl">
       {/* Header + live counters */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -648,18 +648,18 @@ export const ProcessingQueueView: React.FC<ProcessingQueueViewProps> = ({
                 </div>
 
                 {/* Live logs toggle */}
-                <div className="flex items-center justify-between pt-0.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                   <button
                     type="button"
                     onClick={() => toggleLogs(job.id)}
-                    className="text-[11px] font-semibold text-zinc-400 hover:text-white flex items-center gap-1"
+                    className="text-[11px] font-semibold text-zinc-400 hover:text-white flex items-center gap-1 shrink-0"
                   >
                     <Terminal size={12} />
                     <span>{logsOpen ? 'Hide Live Logs' : 'Inspect Live Logs'}</span>
                     {logsOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
                   </button>
                   {job.logs && job.logs.length > 0 && !logsOpen && (
-                    <span className="text-[11px] text-zinc-500 font-mono truncate max-w-[60%]">
+                    <span className="text-[11px] text-zinc-500 font-mono truncate max-w-full sm:max-w-[60%]">
                       {job.logs[job.logs.length - 1]}
                     </span>
                   )}
@@ -745,32 +745,34 @@ export const ProcessingQueueView: React.FC<ProcessingQueueViewProps> = ({
                     isFailed ? 'border-rose-500/30' : 'border-white/8'
                   }`}
                 >
-                  <div className="flex items-start gap-3">
-                    {isDone ? (
-                      <CheckCircle2 size={18} className="text-emerald-400 shrink-0 mt-0.5" />
-                    ) : isFailed ? (
-                      <AlertCircle size={18} className="text-rose-400 shrink-0 mt-0.5" />
-                    ) : (
-                      <X size={18} className="text-zinc-500 shrink-0 mt-0.5" />
-                    )}
+                  <div className="flex flex-col sm:flex-row sm:items-start gap-3">
+                    <div className="flex items-start gap-3 min-w-0 flex-1">
+                      {isDone ? (
+                        <CheckCircle2 size={18} className="text-emerald-400 shrink-0 mt-0.5" />
+                      ) : isFailed ? (
+                        <AlertCircle size={18} className="text-rose-400 shrink-0 mt-0.5" />
+                      ) : (
+                        <X size={18} className="text-zinc-500 shrink-0 mt-0.5" />
+                      )}
 
-                    <div className="min-w-0 flex-1">
-                      <div className="text-sm font-semibold text-white break-words">
-                        {job.title || job.url}
-                      </div>
-                      <div className={`text-xs mt-0.5 break-words ${isFailed ? 'text-rose-300' : 'text-zinc-400'}`}>
-                        {job.message}
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-500 mt-1">
-                        {job.artist && <span>{job.artist}</span>}
-                        {job.finished_at > 0 && <span>{formatTimeAgo(job.finished_at)}</span>}
-                        {job.started_at && job.finished_at ? (
-                          <span>took {formatElapsed(job.started_at, job.finished_at)}</span>
-                        ) : null}
+                      <div className="min-w-0 flex-1">
+                        <div className="text-sm font-semibold text-white break-words leading-snug">
+                          {job.title || job.url}
+                        </div>
+                        <div className={`text-xs mt-0.5 break-words leading-relaxed ${isFailed ? 'text-rose-300' : 'text-zinc-400'}`}>
+                          {job.message}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-zinc-500 mt-1">
+                          {job.artist && <span>{job.artist}</span>}
+                          {job.finished_at > 0 && <span>{formatTimeAgo(job.finished_at)}</span>}
+                          {job.started_at && job.finished_at ? (
+                            <span>took {formatElapsed(job.started_at, job.finished_at)}</span>
+                          ) : null}
+                        </div>
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <div className="flex flex-wrap items-center gap-1.5 pl-7 sm:pl-0 sm:shrink-0">
                       {isDone && job.song_uid && (
                         <>
                           <button
