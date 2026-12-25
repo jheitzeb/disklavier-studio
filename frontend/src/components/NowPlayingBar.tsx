@@ -19,6 +19,7 @@ import {
   Plus,
   Minus,
   Loader2,
+  MoreHorizontal,
 } from 'lucide-react'
 import type { PianoState, QueueState, Song } from '../types'
 import { api, formatDuration } from '../api'
@@ -49,6 +50,7 @@ interface NowPlayingBarProps {
   onOpenQueue: () => void
   onToggleFavorite: (song: Song) => void
   onAddToPlaylist: (song: Song) => void
+  onMoreSong?: (song: Song) => void
   onOpenArtist: (artist: string) => void
   onOpenAlbum: (source: string, albumId: number) => void
   onNotify?: (msg: string) => void
@@ -65,6 +67,7 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
   onOpenQueue,
   onToggleFavorite,
   onAddToPlaylist,
+  onMoreSong,
   onOpenArtist,
   onOpenAlbum,
   onNotify,
@@ -382,9 +385,9 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
           onTouchStart={onSheetTouchStart}
           onTouchMove={onSheetTouchMove}
           onTouchEnd={onSheetTouchEnd}
-          className="fixed inset-0 z-50 flex flex-col px-5 pt-2.5 pb-safe overflow-y-auto animate-sheet-up transition-[background] duration-500"
+          className="fixed inset-0 z-50 bg-[#121212] flex flex-col px-5 pt-2.5 pb-safe overflow-y-auto animate-sheet-up transition-[background] duration-500"
           style={{
-            background: `linear-gradient(180deg, ${accentColors[0]}cc 0%, #14171f 46%, #0b0b0d 100%)`,
+            backgroundImage: `linear-gradient(180deg, ${accentColors[0]}cc 0%, #14171f 46%, #0b0b0d 100%)`,
             transform: sheetDy > 0 ? `translateY(${sheetDy}px)` : undefined,
             transition: sheetDy > 0 ? 'none' : 'transform 0.24s cubic-bezier(0.22, 1, 0.36, 1)',
             opacity: sheetDy > 0 ? Math.max(0.55, 1 - sheetDy / 360) : 1,
@@ -501,10 +504,22 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
                   <button
                     type="button"
                     onClick={() => onAddToPlaylist(currentSong)}
+                    title="Add to playlist"
                     className="p-2 rounded-full text-zinc-300 hover:text-white"
                   >
                     <Plus size={20} />
                   </button>
+                  {onMoreSong && (
+                    <button
+                      type="button"
+                      onClick={() => onMoreSong(currentSong)}
+                      title="Song options & delete"
+                      aria-label="Song options"
+                      className="p-2 rounded-full text-zinc-300 hover:text-white"
+                    >
+                      <MoreHorizontal size={20} />
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -851,18 +866,31 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
             </div>
           </div>
           {currentSong && (
-            <button
-              type="button"
-              onClick={() => handleLikeClick(currentSong)}
-              className={`p-1.5 rounded-full active:scale-90 transition-transform ${
-                currentSong.is_favorite ? 'text-emerald-400' : 'text-zinc-400 hover:text-white'
-              }`}
-            >
-              <Heart
-                size={15}
-                className={`${currentSong.is_favorite ? 'fill-emerald-400' : ''} ${heartPop ? 'animate-heart-pop' : ''}`}
-              />
-            </button>
+            <div className="flex items-center gap-0.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleLikeClick(currentSong)}
+                title="Like song"
+                className={`p-1.5 rounded-full active:scale-90 transition-transform ${
+                  currentSong.is_favorite ? 'text-emerald-400' : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                <Heart
+                  size={15}
+                  className={`${currentSong.is_favorite ? 'fill-emerald-400' : ''} ${heartPop ? 'animate-heart-pop' : ''}`}
+                />
+              </button>
+              {onMoreSong && (
+                <button
+                  type="button"
+                  onClick={() => onMoreSong(currentSong)}
+                  title="Song options & delete"
+                  className="p-1.5 rounded-full text-zinc-400 hover:text-white"
+                >
+                  <MoreHorizontal size={15} />
+                </button>
+              )}
+            </div>
           )}
         </div>
 

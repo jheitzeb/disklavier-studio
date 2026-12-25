@@ -34,6 +34,7 @@ from .queue_manager import QueueManager
 from .search import FuzzySearchIndex
 from .smb_upload import (
     compute_midi_duration_ms,
+    delete_remote_midi_file,
     list_remote_folders,
     sanitize_folder_name,
     sanitize_midi_filename,
@@ -838,7 +839,7 @@ async def get_status():
             "hostname_url": f"http://{socket.gethostname()}:{SERVER_PORT}",
         },
         "app": {
-            "version": updater.state.get("current_version", "v1.0.6"),
+            "version": updater.state.get("current_version", "v1.0.7"),
             "commit": updater.state.get("current_commit", ""),
             "update_available": bool(updater.state.get("update_available", False)),
         },
@@ -922,6 +923,72 @@ async def get_home():
         "top_artists": top_artists,
         "family_albums": family_albums,
         "favorites_count": len(favorites),
+    }
+
+
+@app.delete("/api/songs/{song_uid:path}")
+async def delete_song_from_library(song_uid: str):
+    """Permanently delete a song from the Disklavier (if network/uploaded) and from the app library, playlists, and favorites."""
+    song = db.get_song_by_uid(song_uid)
+    if not song:
+        raise HTTPException(404, "Song not found")
+
+    is_network = song.get("source") == "network"
+    cur_state = _enrich_piano_state(piano.state.to_dict())
+    cur_uid = (cur_state.get("current_song") or {}).get("uid") or ""
+    if cur_uid == song_uid or (
+        piano.state.source_id == song.get("source")
+        and int(piano.state.album_id or 0) == int(song.get("album_id") or -1)
+        and int(piano.state.sel_song_no or 0) == int(song.get("display_order") or -1)
+    ):
+        await piano.stop()
+        await asyncio.sleep(0.35)
+
+    await queue_mgr.remove_song_uid(song_uid)
+
+    deleted_remote_path = ""
+    loop = asyncio.get_running_loop()
+    if is_network and piano.host and song.get("filename"):
+        try:
+            deleted_remote_path = await loop.run_in_executor(
+                None,
+                delete_remote_midi_file,
+                piano.host,
+                song["filename"],
+                song.get("album_title", ""),
+            )
+        except Exception as exc:
+            raise HTTPException(502, f"Could not delete file from Disklavier share: {exc}")
+
+    # Remove permanently from SQLite (for built-in read-only Yamaha hardware songs, hide from future re-syncs)
+    db.delete_song_permanently(song_uid, hide_from_resync=not is_network)
+
+    # Remove any matching YouTube history entry so dead Play buttons never linger
+    fn_low = (song.get("filename") or "").strip().lower()
+    yt_changed = False
+    for jid, j in list(yt_mgr.jobs.items()):
+        if j.get("song_uid") == song_uid or (fn_low and (j.get("midi_filename") or "").strip().lower() == fn_low):
+            yt_mgr.jobs.pop(jid, None)
+            yt_changed = True
+    if yt_changed:
+        yt_mgr._save_jobs()
+        await hub.broadcast("youtube_jobs_sync", yt_mgr.list_jobs())
+
+    # Ask the Disklavier to rebuild its network DB so the deleted file disappears on the piano and all other Macs
+    if is_network and piano.host:
+        if piano.state.playback_status != "play":
+            await _sync_network_source_now()
+        else:
+            _pending_upload_state["pending_refresh"] = True
+
+    await loop.run_in_executor(None, search_index.refresh)
+    await hub.broadcast("library_updated", db.get_stats())
+    await hub.broadcast("state", _enrich_piano_state(piano.state.to_dict()))
+    return {
+        "ok": True,
+        "title": song.get("title", ""),
+        "deleted_from_piano": bool(deleted_remote_path),
+        "remote_path": deleted_remote_path,
     }
 
 

@@ -24,6 +24,7 @@ import {
   Sparkles,
   Download,
   Clock,
+  AlertTriangle,
 } from 'lucide-react'
 import type {
   Album,
@@ -208,6 +209,8 @@ export default function App() {
     playlistActions?: { onMoveUp?: () => void; onMoveDown?: () => void; onRemove?: () => void }
   } | null>(null)
   const [playlistModalSong, setPlaylistModalSong] = useState<Song | null>(null)
+  const [deleteConfirmSong, setDeleteConfirmSong] = useState<Song | null>(null)
+  const [deletingSong, setDeletingSong] = useState(false)
   const [showCreatePlaylist, setShowCreatePlaylist] = useState(false)
   const [playPending, setPlayPending] = useState(false)
   const [optimisticSong, setOptimisticSong] = useState<Song | null>(null)
@@ -324,7 +327,7 @@ export default function App() {
               prev
                 ? { ...prev, update_available: Boolean(msg.data?.update_available) }
                 : {
-                    version: msg.data?.current_version || 'v1.0.6',
+                    version: msg.data?.current_version || 'v1.0.7',
                     commit: msg.data?.current_commit || '',
                     update_available: Boolean(msg.data?.update_available),
                   }
@@ -425,6 +428,39 @@ export default function App() {
   const handleAddToQueue = async (song: Song, playNext = false) => {
     await api.addToQueue(song.uid, playNext)
     notify(playNext ? `Playing "${song.title}" next` : `Added "${song.title}" to Queue`)
+  }
+
+  const handleConfirmDeleteSong = async () => {
+    if (!deleteConfirmSong || deletingSong) return
+    const target = deleteConfirmSong
+    setDeletingSong(true)
+    try {
+      const res = await api.deleteSong(target.uid)
+      const strip = (list: Song[]) => list.filter((s) => s.uid !== target.uid)
+      setHomeData((h) =>
+        h ? { ...h, recent_songs: strip(h.recent_songs), most_played: strip(h.most_played) } : h
+      )
+      setSearchResults((r) => (r ? { ...r, songs: strip(r.songs) } : r))
+      setAlbumDetail((a) => (a ? { ...a, songs: strip(a.songs) } : a))
+      setArtistDetail((a) => (a ? { ...a, songs: strip(a.songs) } : a))
+      setGenreDetail((g) => (g ? { ...g, total: Math.max(0, g.total - 1), songs: strip(g.songs) } : g))
+      setFavorites((f) => strip(f))
+      if (optimisticSong?.uid === target.uid) {
+        setOptimisticSong(null)
+        setPlayPending(false)
+      }
+      setDeleteConfirmSong(null)
+      refreshHomeAndPlaylists()
+      notify(
+        res.deleted_from_piano
+          ? `Permanently deleted "${target.title}" from your piano and library`
+          : `Removed "${target.title}" from your library`
+      )
+    } catch (err: any) {
+      notify(err?.message || 'Could not delete song')
+    } finally {
+      setDeletingSong(false)
+    }
   }
 
   const triggerPlayPending = useCallback((song?: Song | null) => {
@@ -2314,6 +2350,7 @@ export default function App() {
         onOpenQueue={() => navigate({ view: 'queue' })}
         onToggleFavorite={handleToggleFavorite}
         onAddToPlaylist={setPlaylistModalSong}
+        onMoreSong={(s) => openMoreSong(s)}
         onOpenArtist={openArtist}
         onOpenAlbum={openAlbum}
         onNotify={notify}
@@ -2365,7 +2402,93 @@ export default function App() {
         onMoveUp={actionSheetState?.playlistActions?.onMoveUp}
         onMoveDown={actionSheetState?.playlistActions?.onMoveDown}
         onRemoveFromPlaylist={actionSheetState?.playlistActions?.onRemove}
+        onDeleteSong={(s) => setDeleteConfirmSong(s)}
       />
+
+      {/* Stern Permanent Delete Confirmation Modal */}
+      {deleteConfirmSong && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/80 backdrop-blur-xs flex items-center justify-center p-4 animate-sheet-fade"
+          onClick={() => !deletingSong && setDeleteConfirmSong(null)}
+        >
+          <div
+            className="w-full max-w-md bg-[#18181b] border border-rose-500/45 rounded-2xl p-5 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-11 h-11 rounded-full bg-rose-500/20 border border-rose-500/40 text-rose-400 flex items-center justify-center shrink-0">
+                <AlertTriangle size={22} />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="text-base font-extrabold text-white">
+                  {deleteConfirmSong.source === 'network'
+                    ? 'Permanently Delete Song from Piano?'
+                    : 'Permanently Remove Song from Library?'}
+                </h3>
+                <p className="text-xs text-rose-300 font-semibold mt-0.5">
+                  This action cannot be undone.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-3 rounded-xl bg-white/[0.04] border border-white/10 p-3">
+              <Artwork
+                seed={deleteConfirmSong.album_title || deleteConfirmSong.title}
+                src={deleteConfirmSong.artwork_url}
+                genre={deleteConfirmSong.primary_genre}
+                size="sm"
+                rounded="md"
+              />
+              <div className="min-w-0 flex-1">
+                <div className="text-sm font-bold text-white truncate">{deleteConfirmSong.title}</div>
+                <div className="text-xs text-zinc-400 truncate">
+                  {deleteConfirmSong.artist || deleteConfirmSong.album_title}
+                </div>
+                {deleteConfirmSong.filename && (
+                  <div className="text-[11px] font-mono text-zinc-500 truncate mt-0.5">
+                    {deleteConfirmSong.filename}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-rose-500/12 border border-rose-500/30 p-3.5 text-xs text-rose-100 leading-relaxed space-y-1.5">
+              <p className="font-bold text-rose-300">
+                This does NOT just remove the song from your queue or a playlist.
+              </p>
+              {deleteConfirmSong.source === 'network' ? (
+                <p>
+                  Confirming will <strong className="text-white">permanently erase the MIDI file off your Disklavier piano</strong>, stop playback if it is playing, and wipe it from your entire library, search, Liked Songs, and every playlist. You would need to re-import or re-transcribe it to get it back.
+                </p>
+              ) : (
+                <p>
+                  Confirming will <strong className="text-white">permanently remove this song from your Disklavier Studio library</strong>, search, Liked Songs, and every playlist (built-in read-only Yamaha hardware files cannot be erased over Wi-Fi, so it will remain permanently hidden in the app).
+                </p>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={deletingSong}
+                onClick={() => setDeleteConfirmSong(null)}
+                className="px-4 py-2 rounded-full bg-white/10 hover:bg-white/15 disabled:opacity-50 text-xs font-semibold text-zinc-200"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingSong}
+                onClick={handleConfirmDeleteSong}
+                className="px-4 py-2 rounded-full bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-xs font-bold text-white flex items-center gap-1.5 shadow-lg shadow-rose-900/40"
+              >
+                {deletingSong ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />}
+                <span>{deletingSong ? 'Deleting...' : 'Yes, Delete Permanently'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Add to Playlist / Create Playlist Modal */}
       {(playlistModalSong || showCreatePlaylist) && (

@@ -100,6 +100,11 @@ export const api = {
 
   getFavorites: () => request<{ songs: Song[] }>('/api/favorites'),
   getRecentlyAdded: (limit = 40) => request<{ songs: Song[] }>(`/api/songs/recently-added?limit=${limit}`),
+  deleteSong: (song_uid: string) =>
+    request<{ ok: boolean; title: string; deleted_from_piano: boolean; remote_path: string }>(
+      `/api/songs/${encodeURIComponent(song_uid)}`,
+      { method: 'DELETE' }
+    ),
   toggleFavorite: (song_uid: string) =>
     request<{ song_uid: string; is_favorite: boolean }>('/api/favorites/toggle', {
       method: 'POST',

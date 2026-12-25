@@ -140,6 +140,27 @@ class QueueManager:
         await self._emit()
         return await self._schedule_load(target, debounce_sec=0.0)
 
+    async def remove_song_uid(self, song_uid: str) -> Dict[str, Any]:
+        """Remove all instances of a permanently deleted song from the active queue."""
+        async with self._lock:
+            new_items = []
+            new_idx = self.current_index
+            for i, item in enumerate(self.items):
+                if item.get("uid") == song_uid:
+                    if i < self.current_index:
+                        new_idx -= 1
+                    elif i == self.current_index:
+                        new_idx = min(new_idx, len(self.items) - 2)
+                    continue
+                new_items.append(item)
+            self.items = new_items
+            if not self.items:
+                self.current_index = -1
+            else:
+                self.current_index = max(-1, min(new_idx, len(self.items) - 1))
+        await self._emit()
+        return self.to_dict()
+
     async def clear_up_next(self) -> Dict[str, Any]:
         async with self._lock:
             if 0 <= self.current_index < len(self.items):

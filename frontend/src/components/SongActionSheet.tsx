@@ -29,6 +29,7 @@ interface SongActionSheetProps {
   onMoveUp?: () => void
   onMoveDown?: () => void
   onRemoveFromPlaylist?: () => void
+  onDeleteSong?: (song: Song) => void
 }
 
 export const SongActionSheet: React.FC<SongActionSheetProps> = ({
@@ -44,6 +45,7 @@ export const SongActionSheet: React.FC<SongActionSheetProps> = ({
   onMoveUp,
   onMoveDown,
   onRemoveFromPlaylist,
+  onDeleteSong,
 }) => {
   const [dragY, setDragY] = useState(0)
   const startY = useRef(0)
@@ -82,7 +84,7 @@ export const SongActionSheet: React.FC<SongActionSheetProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center animate-sheet-fade"
+      className="fixed inset-0 z-[55] bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center animate-sheet-fade"
       onClick={onClose}
     >
       <div
@@ -196,6 +198,21 @@ export const SongActionSheet: React.FC<SongActionSheetProps> = ({
                   onClick={onRemoveFromPlaylist}
                 />
               )}
+            </div>
+          )}
+
+          {onDeleteSong && (
+            <div>
+              <ActionItem
+                icon={<Trash2 size={19} />}
+                label={
+                  song.source === 'network'
+                    ? 'Delete Permanently from Piano & Library'
+                    : 'Delete Permanently from Library'
+                }
+                danger
+                onClick={() => onDeleteSong(song)}
+              />
             </div>
           )}
         </div>

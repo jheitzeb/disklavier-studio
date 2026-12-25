@@ -190,6 +190,46 @@ def upload_midi_batch(host: str, items: List[tuple[str, bytes]], remote_folder: 
         conn.close()
 
 
+def delete_remote_midi_file(host: str, filename: str, folder_hint: str = "") -> str:
+    """Locate and permanently delete a MIDI file from the Disklavier FromToPC SMB share.
+    Returns the deleted remote path (e.g. '/YouTube Additions/Song.MID') or '' if not found."""
+    target_low = (filename or "").strip().lower()
+    if not target_low or not host:
+        return ""
+    conn = _open_smb(host)
+    try:
+        # 1. Check folder hint first (most common case: album_title matches folder name)
+        dirs_to_check: List[str] = []
+        hint = (folder_hint or "").strip().strip("/")
+        if hint:
+            dirs_to_check.append(f"/{hint}")
+        dirs_to_check.append("/")
+        try:
+            for entry in conn.listPath(SHARE_NAME, "/"):
+                if entry.isDirectory and not entry.filename.startswith("."):
+                    dpath = f"/{entry.filename}"
+                    if dpath not in dirs_to_check:
+                        dirs_to_check.append(dpath)
+        except Exception:
+            pass
+
+        for dpath in dirs_to_check:
+            try:
+                entries = conn.listPath(SHARE_NAME, dpath)
+            except Exception:
+                continue
+            for e in entries:
+                if e.isDirectory or e.filename.startswith("."):
+                    continue
+                if e.filename.lower() == target_low:
+                    full_path = f"/{e.filename}" if dpath == "/" else f"{dpath}/{e.filename}"
+                    conn.deleteFiles(SHARE_NAME, full_path)
+                    return full_path
+        return ""
+    finally:
+        conn.close()
+
+
 def sync_local_midi_folder_to_piano(
     host: str,
     local_dir: Path,

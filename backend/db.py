@@ -118,6 +118,11 @@ class LibraryDB:
                         key TEXT PRIMARY KEY,
                         value TEXT NOT NULL
                     );
+
+                    CREATE TABLE IF NOT EXISTS hidden_songs (
+                        song_uid TEXT PRIMARY KEY,
+                        hidden_at REAL NOT NULL
+                    );
                     """
                 )
                 # Lightweight schema migrations for existing DBs
@@ -330,10 +335,13 @@ class LibraryDB:
                     if fn_low:
                         prev_by_fn[fn_low] = rd
 
+                hidden_uids = {r["song_uid"] for r in conn.execute("SELECT song_uid FROM hidden_songs")}
                 now_ts = time.time()
                 uid_migrations: Dict[str, str] = {}
                 prepared_rows = []
                 for s in songs:
+                    if s["uid"] in hidden_uids:
+                        continue
                     fn_low = (s.get("filename") or "").lower()
                     prev = prev_by_fn.get(fn_low) if fn_low else prev_by_uid.get(s["uid"])
                     duration_ms = s["duration_ms"]
@@ -428,6 +436,41 @@ class LibraryDB:
                 )
                 self._relink_custom_playlist_tracks_conn(conn, source, uid_migrations)
                 conn.commit()
+            finally:
+                conn.close()
+
+    def delete_song_permanently(self, song_uid: str, hide_from_resync: bool = False) -> Optional[Dict[str, Any]]:
+        """Permanently delete a song from songs, all custom playlists, favorites, and play history."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT * FROM songs WHERE uid = ?", (song_uid,)).fetchone()
+                if not row:
+                    return None
+                song = dict(row)
+                fn_low = (song.get("filename") or "").strip().lower()
+                src = song.get("source") or ""
+                album_uid = song.get("album_uid") or ""
+
+                conn.execute("DELETE FROM songs WHERE uid = ?", (song_uid,))
+                conn.execute("DELETE FROM custom_playlist_tracks WHERE song_uid = ?", (song_uid,))
+                if fn_low and src == "network":
+                    conn.execute(
+                        "DELETE FROM custom_playlist_tracks WHERE song_source = 'network' AND LOWER(song_filename) = ?",
+                        (fn_low,),
+                    )
+                conn.execute("DELETE FROM favorites WHERE song_uid = ?", (song_uid,))
+                conn.execute("DELETE FROM play_history WHERE song_uid = ?", (song_uid,))
+                if hide_from_resync:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO hidden_songs(song_uid, hidden_at) VALUES(?, ?)",
+                        (song_uid, time.time()),
+                    )
+                if album_uid:
+                    remaining = conn.execute("SELECT COUNT(*) FROM songs WHERE album_uid = ?", (album_uid,)).fetchone()[0]
+                    conn.execute("UPDATE albums SET song_count = ? WHERE uid = ?", (remaining, album_uid))
+                conn.commit()
+                return song
             finally:
                 conn.close()
 
