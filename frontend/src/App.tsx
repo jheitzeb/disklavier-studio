@@ -23,6 +23,7 @@ import {
   Activity,
   Sparkles,
   Download,
+  Clock,
 } from 'lucide-react'
 import type {
   Album,
@@ -190,8 +191,14 @@ export default function App() {
     genre: GenreInfo
     albums: Album[]
     total: number
+    all_total?: number
+    added_count?: number
+    sort?: string
+    source?: string
     songs: Song[]
   } | null>(null)
+  const [genreSort, setGenreSort] = useState<'popular' | 'recent' | 'title'>('popular')
+  const [genreSource, setGenreSource] = useState<'all' | 'network'>('all')
 
   const [favorites, setFavorites] = useState<Song[]>([])
 
@@ -220,6 +227,10 @@ export default function App() {
 
   const navigate = useCallback(
     (next: Route) => {
+      if (next.view === 'genre' && (route.view !== 'genre' || route.genreId !== next.genreId)) {
+        setGenreDetail(null)
+        setGenreSource('all')
+      }
       setHistoryStack((prev) => [...prev.slice(-20), route])
       setRoute(next)
       mainRef.current?.scrollTo({ top: 0 })
@@ -308,7 +319,7 @@ export default function App() {
               prev
                 ? { ...prev, update_available: Boolean(msg.data?.update_available) }
                 : {
-                    version: msg.data?.current_version || 'v1.0.2',
+                    version: msg.data?.current_version || 'v1.0.3',
                     commit: msg.data?.current_commit || '',
                     update_available: Boolean(msg.data?.update_available),
                   }
@@ -369,8 +380,7 @@ export default function App() {
       setAlbumDetail(null)
       api.getAlbumDetail(route.source, route.albumId).then(setAlbumDetail).catch(() => {})
     } else if (route.view === 'genre') {
-      setGenreDetail(null)
-      api.getGenreDetail(route.genreId).then(setGenreDetail).catch(() => {})
+      api.getGenreDetail(route.genreId, 250, genreSort, genreSource).then(setGenreDetail).catch(() => {})
     } else if (route.view === 'favorites') {
       api.getFavorites().then((d) => setFavorites(d.songs)).catch(() => {})
     } else if (route.view === 'playlists') {
@@ -382,7 +392,7 @@ export default function App() {
         })
         .catch(() => {})
     }
-  }, [route, albumsSource, albumsSort, artistFilter])
+  }, [route, albumsSource, albumsSort, artistFilter, genreSort, genreSource])
 
   const handleToggleFavorite = async (song: Song) => {
     const res = await api.toggleFavorite(song.uid)
@@ -1500,7 +1510,13 @@ export default function App() {
                           <button
                             type="button"
                             onClick={() => {
-                              api.playContext({ context_type: 'genre', genre_id: genreDetail.genre.id, shuffle: true })
+                              api.playContext({
+                                context_type: 'genre',
+                                genre_id: genreDetail.genre.id,
+                                sort: genreSort,
+                                source: genreSource,
+                                shuffle: true,
+                              })
                               notify(`Shuffling ${genreDetail.genre.name}`)
                             }}
                             className="p-2 rounded-full text-white/85 hover:text-white"
@@ -1511,7 +1527,13 @@ export default function App() {
                           <button
                             type="button"
                             onClick={() =>
-                              api.playContext({ context_type: 'genre', genre_id: genreDetail.genre.id, shuffle: false })
+                              api.playContext({
+                                context_type: 'genre',
+                                genre_id: genreDetail.genre.id,
+                                sort: genreSort,
+                                source: genreSource,
+                                shuffle: false,
+                              })
                             }
                             className="w-11 h-11 rounded-full bg-emerald-500 text-zinc-950 flex items-center justify-center shadow-lg"
                             title="Play"
@@ -1519,6 +1541,47 @@ export default function App() {
                             <Play size={20} className="fill-zinc-950 ml-0.5" />
                           </button>
                         </div>
+                      </div>
+
+                      {/* Sort & Added-Songs Filter Pills */}
+                      <div className="flex flex-wrap items-center gap-1.5 mt-3.5">
+                        {[
+                          { id: 'popular' as const, label: 'Most Played' },
+                          { id: 'recent' as const, label: 'Date Added' },
+                          { id: 'title' as const, label: 'A-Z' },
+                        ].map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setGenreSort(opt.id)}
+                            className={`px-3 py-1.5 rounded-full text-xs font-semibold transition-colors inline-flex items-center gap-1.5 ${
+                              genreSort === opt.id
+                                ? 'bg-white text-zinc-950 shadow-sm'
+                                : 'bg-black/30 hover:bg-black/45 text-white/85 border border-white/10'
+                            }`}
+                          >
+                            {opt.id === 'recent' && <Clock size={12} />}
+                            {opt.label}
+                          </button>
+                        ))}
+                        {(genreDetail.added_count ?? 0) > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const next = genreSource === 'network' ? 'all' : 'network'
+                              setGenreSource(next)
+                              if (next === 'network') setGenreSort('recent')
+                            }}
+                            className={`px-3 py-1.5 rounded-full text-xs font-semibold transition-colors inline-flex items-center gap-1.5 ml-auto sm:ml-2 ${
+                              genreSource === 'network'
+                                ? 'bg-emerald-500 text-zinc-950 shadow-sm'
+                                : 'bg-black/30 hover:bg-black/45 text-emerald-300 border border-emerald-400/30'
+                            }`}
+                          >
+                            <Sparkles size={12} />
+                            <span>My Added ({genreDetail.added_count})</span>
+                          </button>
+                        )}
                       </div>
                     </div>
 
@@ -1535,6 +1598,8 @@ export default function App() {
                             api.playContext({
                               context_type: 'genre',
                               genre_id: genreDetail.genre.id,
+                              sort: genreSort,
+                              source: genreSource,
                               start_song_uid: s.uid,
                             })
                           }

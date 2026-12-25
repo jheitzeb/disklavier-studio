@@ -67,8 +67,17 @@ export const api = {
     ),
 
   getGenres: () => request<{ genres: GenreInfo[] }>('/api/genres'),
-  getGenreDetail: (id: string, limit = 250) =>
-    request<{ genre: GenreInfo; albums: Album[]; total: number; songs: Song[] }>(`/api/genres/${encodeURIComponent(id)}?limit=${limit}`),
+  getGenreDetail: (id: string, limit = 250, sort = 'popular', source = 'all') =>
+    request<{
+      genre: GenreInfo
+      albums: Album[]
+      total: number
+      all_total?: number
+      added_count?: number
+      sort?: string
+      source?: string
+      songs: Song[]
+    }>(`/api/genres/${encodeURIComponent(id)}?limit=${limit}&sort=${encodeURIComponent(sort)}&source=${encodeURIComponent(source)}`),
 
   getArtists: (q = '') => request<{ artists: ArtistSummary[] }>(`/api/artists?q=${encodeURIComponent(q)}&limit=300`),
   getArtistDetail: (artist: string) =>
@@ -90,6 +99,7 @@ export const api = {
     request<{ album: Album; songs: Song[] }>(`/api/albums/${encodeURIComponent(source)}/${albumId}`),
 
   getFavorites: () => request<{ songs: Song[] }>('/api/favorites'),
+  getRecentlyAdded: (limit = 40) => request<{ songs: Song[] }>(`/api/songs/recently-added?limit=${limit}`),
   toggleFavorite: (song_uid: string) =>
     request<{ song_uid: string; is_favorite: boolean }>('/api/favorites/toggle', {
       method: 'POST',
@@ -130,6 +140,7 @@ export const api = {
     playlist_id?: number
     artist?: string
     genre_id?: string
+    sort?: string
     start_song_uid?: string
     shuffle?: boolean
   }) => request('/api/play/context', { method: 'POST', body: JSON.stringify(payload) }),

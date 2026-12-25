@@ -20,11 +20,13 @@ class QueueManager:
         piano: DisklavierClient,
         on_queue_change: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
         verify_song_fn: Optional[Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None,
+        before_next_track_fn: Optional[Callable[[], Awaitable[None]]] = None,
     ) -> None:
         self.db = db
         self.piano = piano
         self._on_queue_change = on_queue_change
         self._verify_song_fn = verify_song_fn
+        self._before_next_track_fn = before_next_track_fn
         self.context_name: str = ""
         self.context_type: str = ""  # "playlist" | "album" | "artist" | "genre" | "favorites" | "search"
         self.items: List[Dict[str, Any]] = []  # each item has queue_id + song fields
@@ -209,6 +211,13 @@ class QueueManager:
 
     async def on_piano_track_finished(self) -> None:
         """Called automatically when the piano finishes playing the current track."""
+        # If any newly uploaded YouTube/MIDI songs are waiting to be indexed, index them right here
+        # in the natural gap between songs so playback is never interrupted and songs are immediately ready.
+        if self._before_next_track_fn:
+            try:
+                await self._before_next_track_fn()
+            except Exception:
+                pass
         async with self._lock:
             if not self.items or self.current_index < 0:
                 return

@@ -381,7 +381,7 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
             className="mt-0.5 accent-emerald-500"
           />
           <span>
-            <strong className="text-amber-200">Piano is currently playing:</strong> briefly stop playback to index the new songs immediately (otherwise files upload silently and you can tap Finish Indexing when the song ends).
+            <strong className="text-amber-200">Piano is currently playing:</strong> briefly stop playback to index the new songs immediately (otherwise they upload quietly and index automatically as soon as the current song ends).
           </span>
         </label>
       )}

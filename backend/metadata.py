@@ -129,8 +129,61 @@ KNOWN_ARTISTS: Dict[str, Tuple[str, str]] = {
     "max richter": ("Max Richter", "new_age"),
     "nils frahm": ("Nils Frahm", "new_age"),
     "olafur arnalds": ("Olafur Arnalds", "new_age"),
+    "riopy": ("RIOPY", "new_age"),
+    "joep beving": ("Joep Beving", "new_age"),
+    "alexis ffrench": ("Alexis Ffrench", "new_age"),
+    "yann tiersen": ("Yann Tiersen", "film_disney"),
+    "chilly gonzales": ("Chilly Gonzales", "new_age"),
+    "ian wong": ("Ian Wong", "new_age"),
+    "frozen silence": ("Frozen Silence", "new_age"),
+    "david nevue": ("David Nevue", "new_age"),
+    "kevin kern": ("Kevin Kern", "new_age"),
     "joe hisaishi": ("Joe Hisaishi", "film_disney"),
     "nobuo uematsu": ("Nobuo Uematsu", "film_disney"),
+    "vangelis": ("Vangelis", "film_disney"),
+    "vince guaraldi": ("Vince Guaraldi", "jazz"),
+    "vince guaraldi trio": ("Vince Guaraldi", "jazz"),
+    "keith jarrett": ("Keith Jarrett", "jazz"),
+    "ahmad jamal": ("Ahmad Jamal", "jazz"),
+    "chucho valdes": ("Chucho Valdes", "jazz"),
+    "thelonious monk": ("Thelonious Monk", "jazz"),
+    "herbie hancock": ("Herbie Hancock", "jazz"),
+    "chick corea": ("Chick Corea", "jazz"),
+    "brad mehldau": ("Brad Mehldau", "jazz"),
+    "erroll garner": ("Erroll Garner", "jazz"),
+    "miles davis": ("Miles Davis", "jazz"),
+    "ella fitzgerald": ("Ella Fitzgerald", "jazz"),
+    "louis armstrong": ("Louis Armstrong", "jazz"),
+    "ben folds": ("Ben Folds", "pop"),
+    "ben folds five": ("Ben Folds", "pop"),
+    "keane": ("Keane", "pop"),
+    "chris martin": ("Coldplay", "pop"),
+    "phil collins": ("Phil Collins", "rock_oldies"),
+    "radiohead": ("Radiohead", "rock_oldies"),
+    "john lennon": ("John Lennon", "rock_oldies"),
+    "paul mccartney": ("Paul McCartney", "rock_oldies"),
+    "bangles": ("The Bangles", "rock_oldies"),
+    "the bangles": ("The Bangles", "rock_oldies"),
+    "bruno mars": ("Bruno Mars", "pop"),
+    "billie eilish": ("Billie Eilish", "pop"),
+    "lady gaga": ("Lady Gaga", "pop"),
+    "john mayer": ("John Mayer", "pop"),
+    "sara bareilles": ("Sara Bareilles", "pop"),
+    "vanessa carlton": ("Vanessa Carlton", "pop"),
+    "sarah mclachlan": ("Sarah McLachlan", "pop"),
+    "evgeny kissin": ("Evgeny Kissin", "classical"),
+    "lang lang": ("Lang Lang", "classical"),
+    "yuja wang": ("Yuja Wang", "classical"),
+    "martha argerich": ("Martha Argerich", "classical"),
+    "glenn gould": ("Glenn Gould", "classical"),
+    "vladimir horowitz": ("Vladimir Horowitz", "classical"),
+    "frederico colli": ("Federico Colli", "classical"),
+    "federico colli": ("Federico Colli", "classical"),
+    "pentatonix": ("Pentatonix", "holiday"),
+    "mariah carey": ("Mariah Carey", "pop"),
+    "bing crosby": ("Bing Crosby", "holiday"),
+    "mannheim steamroller": ("Mannheim Steamroller", "holiday"),
+    "trans-siberian orchestra": ("Trans-Siberian Orchestra", "holiday"),
 }
 
 GENRE_KEYWORDS: List[Tuple[str, List[str]]] = [
@@ -140,7 +193,18 @@ GENRE_KEYWORDS: List[Tuple[str, List[str]]] = [
         "frosty", "rudolph", "white christmas", "manger", "bethlehem", "sacred", "hymn",
         "gospel", "ave maria", "hallelujah", "joy to the world", "deck the halls",
         "silver bells", "let it snow", "chestnuts", "feliz navidad", "hanukkah",
-        "seasons greetings", "tis the season", "advent",
+        "seasons greetings", "tis the season", "advent", "carol of the bells",
+        "o come all ye", "o come, all ye", "hark the herald", "hark! the herald",
+        "we wish you a merry", "angels we have heard", "god rest ye", "what child is this",
+        "little drummer", "first noel", "it came upon", "o little town", "auld lang syne",
+        "charlie brown christmas", "linus and lucy", "christmas time is here", "o tannenbaum",
+        "greensleeves", "o christmas tree", "we three kings", "good king wenceslas",
+        "do you hear what i hear", "mary did you know", "have yourself a merry",
+        "most wonderful time of the year", "rockin around", "holly jolly", "blue christmas",
+        "last christmas", "all i want for christmas", "twelve days of christmas",
+        "12 days of christmas", "sleigh ride", "walking in a winter", "baby its cold outside",
+        "baby it's cold outside", "it's beginning to look a lot like", "merry christmas",
+        "happy holidays", "festive", "christmas eve", "winter song",
     ]),
     ("broadway", [
         "broadway", "musical", "showtune", "show tune", "phantom of the opera",
@@ -157,6 +221,11 @@ GENRE_KEYWORDS: List[Tuple[str, List[str]]] = [
         "cinderella", "toy story", "up theme", "la la land", "godfather", "james bond",
         "007", "schindler", "amelie", "interstellar", "inception", "ghibli", "miyazaki",
         "studio ghibli", "hollywood", "oscar", "academy award", "motion picture",
+        "anime", "video game", "zelda", "final fantasy", "minecraft", "pirates of the caribbean",
+        "howl's moving castle", "spirited away", "totoro", "forrest gump", "comptine",
+        "game of thrones", "stranger things", "mister rogers", "mr rogers", "mr. rogers",
+        "won't you be my neighbor", "rainbow connection", "muppets", "sesame street",
+        "tv theme", "ost", "movie theme", "peanuts",
     ]),
     ("jazz", [
         "jazz", "swing", "blues", "ragtime", "boogie", "bebop", "bossa", "samba",
@@ -200,6 +269,8 @@ GENRE_KEYWORDS: List[Tuple[str, List[str]]] = [
         "winston", "yiruma", "einaudi", "brickman", "lanz", "yanni", "clayderman",
         "river flows in you", "nuvole bianche", "kiss the rain", "solitude",
         "reflections", "whisper", "twilight", "evening", "sunset", "moonlight mood",
+        "neoclassical", "neo-classical", "modern classical", "minimalist", "peaceful piano",
+        "nils frahm", "max richter", "olafur arnalds", "riopy", "joep beving", "alexis ffrench",
     ]),
     ("country_folk", [
         "country", "folk", "americana", "bluegrass", "western", "nashville",
@@ -362,6 +433,32 @@ def parse_song_title_and_artist(
     return title, artist
 
 
+def map_external_genre(external_genre: str) -> str:
+    """Map Apple Music / iTunes primaryGenreName to a Disklavier Studio genre_id."""
+    g = (external_genre or "").strip().lower()
+    if not g:
+        return ""
+    if any(k in g for k in ("holiday", "christmas", "christian", "gospel", "sacred", "seasonal")):
+        return "holiday"
+    if any(k in g for k in ("classical", "opera", "baroque", "romantic", "chamber")):
+        return "classical"
+    if any(k in g for k in ("jazz", "blues", "swing", "big band", "vocal jazz", "ragtime")):
+        return "jazz"
+    if any(k in g for k in ("broadway", "musical", "showtune", "stage")):
+        return "broadway"
+    if any(k in g for k in ("soundtrack", "disney", "anime", "children", "tv", "film", "cinema", "video game")):
+        return "film_disney"
+    if any(k in g for k in ("new age", "ambient", "relaxation", "meditation", "easy listening", "instrumental")):
+        return "new_age"
+    if any(k in g for k in ("country", "folk", "americana", "bluegrass", "singer/songwriter", "celtic")):
+        return "country_folk"
+    if any(k in g for k in ("classic rock", "rock", "oldies", "alternative", "indie", "punk", "metal", "motown", "soul")):
+        return "rock_oldies"
+    if any(k in g for k in ("pop", "r&b", "hip-hop", "dance", "electronic", "adult contemporary", "vocal")):
+        return "pop"
+    return ""
+
+
 def classify_genres(
     raw_genre: str,
     title: str,
@@ -369,6 +466,8 @@ def classify_genres(
     album_title: str,
     source: str,
     your_record: bool = False,
+    extra_text: str = "",
+    external_genre: str = "",
 ) -> List[str]:
     """Return ordered list of genre IDs (always at least 1)."""
     genres: List[str] = []
@@ -382,16 +481,36 @@ def classify_genres(
     if your_record or any(k in family_blob for k in ("my recording", "family recording", "home recording")):
         add("family")
 
+    # Holiday takes top priority when the song itself is clearly a holiday/Christmas piece
+    # (so e.g. Vince Guaraldi's "Christmas Time Is Here" lands in Holiday first AND Jazz second)
+    title_album_blob = f" {raw_genre or ''} {album_title or ''} {title or ''} {extra_text or ''} ".lower()
+    ext_gid = map_external_genre(external_genre)
+    if ext_gid == "holiday":
+        add("holiday")
+    else:
+        for kw in GENRE_KEYWORDS[0][1]:  # holiday keywords
+            if len(kw) <= 3:
+                if re.search(r"\b" + re.escape(kw) + r"\b", title_album_blob):
+                    add("holiday")
+                    break
+            elif kw in title_album_blob:
+                add("holiday")
+                break
+
     # Known artist primary genre
     if artist:
         low_a = artist.lower()
-        for key, (_, gid) in KNOWN_ARTISTS.items():
-            if key == low_a or key in low_a:
+        for key, (_, gid) in sorted(KNOWN_ARTISTS.items(), key=lambda kv: -len(kv[0])):
+            if key == low_a or re.search(r"\b" + re.escape(key) + r"\b", low_a):
                 add(gid)
                 break
 
-    # Keyword scan across raw_genre + album + title + artist
-    blob = f" {raw_genre or ''} {album_title or ''} {title or ''} {artist or ''} ".lower()
+    # External catalog genre (e.g. Apple Music / iTunes primaryGenreName)
+    if ext_gid:
+        add(ext_gid)
+
+    # Keyword scan across raw_genre + album + title + artist + extra_text (YouTube tags/description/filename)
+    blob = f" {raw_genre or ''} {album_title or ''} {title or ''} {artist or ''} {extra_text or ''} ".lower()
     for gid, keywords in GENRE_KEYWORDS:
         for kw in keywords:
             if len(kw) <= 3:

@@ -848,19 +848,29 @@ export const ProcessingQueueView: React.FC<ProcessingQueueViewProps> = ({
                         </>
                       )}
                       {isDone && !job.song_uid && (
-                        <button
-                          type="button"
-                          disabled={syncingJobId === job.id}
-                          onClick={() => handleSyncAndPlay(job, true)}
-                          className="px-3 py-1.5 rounded-full bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-zinc-950 font-bold text-xs flex items-center gap-1"
-                        >
-                          {syncingJobId === job.id ? (
-                            <Loader2 size={12} className="animate-spin" />
-                          ) : (
-                            <Play size={12} className="fill-zinc-950" />
-                          )}
-                          <span>{syncingJobId === job.id ? 'Loading...' : 'Play'}</span>
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            disabled={syncingJobId === job.id}
+                            onClick={() => handleSyncAndPlay(job, true)}
+                            className="px-3 py-1.5 rounded-full bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-zinc-950 font-bold text-xs flex items-center gap-1"
+                          >
+                            {syncingJobId === job.id ? (
+                              <Loader2 size={12} className="animate-spin" />
+                            ) : (
+                              <Play size={12} className="fill-zinc-950" />
+                            )}
+                            <span>{syncingJobId === job.id ? 'Loading...' : 'Play'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={syncingJobId === job.id}
+                            onClick={() => handleSyncAndPlay(job, false)}
+                            className="px-2.5 py-1.5 rounded-full bg-white/10 hover:bg-white/15 disabled:opacity-50 text-zinc-100 font-semibold text-xs flex items-center gap-1"
+                          >
+                            <ListPlus size={13} /> Queue
+                          </button>
+                        </>
                       )}
                       {(isFailed || job.status === 'cancelled') && (
                         <button

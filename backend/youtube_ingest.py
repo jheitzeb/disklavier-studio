@@ -138,6 +138,12 @@ def fetch_youtube_metadata(url: str) -> Dict[str, str]:
         flags=re.IGNORECASE,
     ).strip()
 
+    raw_tags = info.get("tags") or []
+    tags_str = ", ".join(str(t).strip() for t in raw_tags[:18] if str(t).strip())
+    raw_cats = info.get("categories") or []
+    cats_str = ", ".join(str(c).strip() for c in raw_cats[:5] if str(c).strip())
+    desc_str = re.sub(r"\s+", " ", (info.get("description") or "").strip())[:280]
+
     return {
         "video_id": info.get("id") or "",
         "raw_title": raw_title,
@@ -146,6 +152,9 @@ def fetch_youtube_metadata(url: str) -> Dict[str, str]:
         "composer": artist or "Unknown",
         "duration_sec": str(duration),
         "thumbnail": info.get("thumbnail") or "",
+        "tags": tags_str,
+        "categories": cats_str,
+        "description": desc_str,
     }
 
 
@@ -724,6 +733,14 @@ class YouTubeIngestManager:
                         job["composer"] = meta["composer"] or job["artist"]
                     if meta.get("thumbnail"):
                         job["thumbnail"] = meta["thumbnail"]
+                    if meta.get("raw_title"):
+                        job["raw_title"] = meta["raw_title"]
+                    if meta.get("tags"):
+                        job["tags"] = meta["tags"]
+                    if meta.get("categories"):
+                        job["categories"] = meta["categories"]
+                    if meta.get("description"):
+                        job["description"] = meta["description"]
                     if meta.get("duration_sec"):
                         try:
                             job["duration_sec"] = int(meta["duration_sec"])

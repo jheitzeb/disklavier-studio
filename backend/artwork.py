@@ -100,6 +100,51 @@ def fetch_itunes_artwork(term: str, entity: str = "song") -> str:
     return ""
 
 
+def fetch_itunes_track_metadata(title: str, artist: str = "") -> Dict[str, str]:
+    """Query Apple's free iTunes Search API for primaryGenreName and artwork."""
+    clean_t = _clean_query_title(title)
+    clean_a = _clean_query_title(artist)
+    term = f"{clean_t} {clean_a}".strip() or clean_t or clean_a
+    if not term or len(term) < 2:
+        return {}
+    data = _http_json(
+        "https://itunes.apple.com/search?"
+        + urllib.parse.urlencode({"term": term, "media": "music", "entity": "song", "limit": 5}),
+        timeout=4.5,
+    )
+    if not data or not data.get("results"):
+        return {}
+    results = data.get("results") or []
+    t_low = clean_t.lower()
+    a_low = clean_a.lower()
+    best = None
+    best_score = -1
+    for item in results:
+        it_track = (item.get("trackName") or "").lower()
+        it_artist = (item.get("artistName") or "").lower()
+        score = 0
+        if t_low and (t_low in it_track or it_track in t_low):
+            score += 4
+        if a_low and (a_low in it_artist or it_artist in a_low):
+            score += 4
+        if item.get("primaryGenreName"):
+            score += 1
+        if score > best_score:
+            best_score = score
+            best = item
+    if not best:
+        return {}
+    art = best.get("artworkUrl100") or best.get("artworkUrl60") or ""
+    if art:
+        art = art.replace("100x100bb", "300x300bb").replace("60x60bb", "300x300bb")
+    return {
+        "genre": best.get("primaryGenreName") or "",
+        "artwork_url": art,
+        "artist": best.get("artistName") or "",
+        "track": best.get("trackName") or "",
+    }
+
+
 class ArtworkService:
     """Caches real album covers & artist portraits in SQLite and resolves misses on demand."""
 
@@ -190,6 +235,22 @@ class ArtworkService:
         if url:
             self.set_cached(key, url)
         return url
+
+    def lookup_itunes_genre(self, title: str = "", artist: str = "") -> str:
+        """Cached lookup of Apple Music / iTunes primaryGenreName (free, unauthenticated)."""
+        clean_t = _clean_query_title(title)
+        clean_a = _clean_query_title(artist)
+        if not clean_t and not clean_a:
+            return ""
+        key = _norm_key("itunes_genre", clean_a, clean_t)
+        cached = self.get_cached(key)
+        if cached is not None:
+            return cached
+        meta = fetch_itunes_track_metadata(clean_t, clean_a)
+        genre = (meta.get("genre") or "").strip()
+        # Cache even empty string so we don't repeatedly hit iTunes on misses
+        self.set_cached(key, genre)
+        return genre
 
     def enrich_songs_and_albums(self, song_uids: List[str]) -> Dict[str, int]:
         """Gently fetch and persist real artwork_url for priority songs and albums."""

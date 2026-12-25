@@ -74,6 +74,7 @@ class LibraryDB:
                         rating INTEGER NOT NULL DEFAULT 0,
                         song_type TEXT NOT NULL DEFAULT '',
                         your_record INTEGER NOT NULL DEFAULT 0,
+                        added_at REAL NOT NULL DEFAULT 0,
                         search_blob TEXT NOT NULL DEFAULT ''
                     );
                     CREATE INDEX IF NOT EXISTS idx_songs_album ON songs(source, album_id, display_order);
@@ -120,6 +121,9 @@ class LibraryDB:
                     """
                 )
                 # Lightweight schema migrations for existing DBs
+                song_cols_init = {r["name"] for r in conn.execute("PRAGMA table_info(songs)")}
+                if "added_at" not in song_cols_init:
+                    conn.execute("ALTER TABLE songs ADD COLUMN added_at REAL NOT NULL DEFAULT 0")
                 cpl_cols = {r["name"] for r in conn.execute("PRAGMA table_info(custom_playlist_tracks)")}
                 if "song_filename" not in cpl_cols:
                     conn.execute("ALTER TABLE custom_playlist_tracks ADD COLUMN song_filename TEXT NOT NULL DEFAULT ''")
@@ -305,15 +309,17 @@ class LibraryDB:
             try:
                 song_cols = {r["name"] for r in conn.execute("PRAGMA table_info(songs)")}
                 has_artwork = "artwork_url" in song_cols
+                has_added_at = "added_at" in song_cols
 
-                # Snapshot prior metadata by filename so network re-indexing preserves durations, cover art, enriched titles, and playlist links
+                # Snapshot prior metadata by filename so network re-indexing preserves durations, cover art, enriched titles, genres, added_at, and playlist links
                 prev_by_fn: Dict[str, Dict[str, Any]] = {}
                 prev_by_uid: Dict[str, Dict[str, Any]] = {}
-                select_cols = (
-                    "uid, filename, title, artist, duration_ms, search_blob, artwork_url"
-                    if has_artwork
-                    else "uid, filename, title, artist, duration_ms, search_blob"
-                )
+                extra_sel = ""
+                if has_artwork:
+                    extra_sel += ", artwork_url"
+                if has_added_at:
+                    extra_sel += ", added_at"
+                select_cols = f"uid, filename, title, artist, primary_genre, genres_json, duration_ms, search_blob{extra_sel}"
                 for r in conn.execute(
                     f"SELECT {select_cols} FROM songs WHERE source = ? AND (album_uid = ? OR filename != '')",
                     (source, album_uid),
@@ -324,6 +330,7 @@ class LibraryDB:
                     if fn_low:
                         prev_by_fn[fn_low] = rd
 
+                now_ts = time.time()
                 uid_migrations: Dict[str, str] = {}
                 prepared_rows = []
                 for s in songs:
@@ -332,8 +339,11 @@ class LibraryDB:
                     duration_ms = s["duration_ms"]
                     title = s["title"]
                     artist = s["artist"]
+                    primary_genre_row = s["primary_genre"]
+                    genres_json_row = json.dumps(s["genres"])
                     search_blob = s["search_blob"]
                     artwork_url = s.get("artwork_url", "")
+                    added_at_val = float(s.get("added_at") or 0.0)
                     if prev:
                         if prev["uid"] != s["uid"]:
                             uid_migrations[prev["uid"]] = s["uid"]
@@ -341,14 +351,23 @@ class LibraryDB:
                             duration_ms = prev["duration_ms"]
                         if not artwork_url and prev.get("artwork_url"):
                             artwork_url = prev["artwork_url"]
-                        # Preserve enriched YouTube/curated title & artist on network re-syncs
-                        if source == "network" and (prev.get("artwork_url") or (prev.get("duration_ms") or 0) > 0):
+                        if added_at_val <= 0 and float(prev.get("added_at") or 0.0) > 0:
+                            added_at_val = float(prev["added_at"])
+                        # Preserve enriched YouTube/curated title, artist & genre on network re-syncs
+                        if source == "network" and (prev.get("artwork_url") or (prev.get("duration_ms") or 0) > 0 or float(prev.get("added_at") or 0.0) > 0):
                             if prev.get("title"):
                                 title = prev["title"]
                             if prev.get("artist"):
                                 artist = prev["artist"]
+                            if prev.get("primary_genre") and prev.get("primary_genre") != "piano_solo":
+                                primary_genre_row = prev["primary_genre"]
+                                if prev.get("genres_json"):
+                                    genres_json_row = prev["genres_json"]
                             if prev.get("search_blob"):
                                 search_blob = prev["search_blob"]
+                    elif source == "network" and added_at_val <= 0:
+                        # Brand-new network song discovered for the first time
+                        added_at_val = now_ts
 
                     row_tuple = (
                         s["uid"],
@@ -361,8 +380,8 @@ class LibraryDB:
                         title,
                         artist,
                         s["album_title"],
-                        s["primary_genre"],
-                        json.dumps(s["genres"]),
+                        primary_genre_row,
+                        genres_json_row,
                         s["filename"],
                         s["comment"],
                         duration_ms,
@@ -375,33 +394,26 @@ class LibraryDB:
                     )
                     if has_artwork:
                         row_tuple = row_tuple + (artwork_url,)
+                    if has_added_at:
+                        row_tuple = row_tuple + (added_at_val,)
                     prepared_rows.append(row_tuple)
 
                 conn.execute("DELETE FROM songs WHERE album_uid = ?", (album_uid,))
+                insert_cols = [
+                    "uid", "source", "song_id", "album_id", "album_uid", "display_order",
+                    "raw_title", "title", "artist", "album_title", "primary_genre", "genres_json",
+                    "filename", "comment", "duration_ms", "play_count", "last_played",
+                    "rating", "song_type", "your_record", "search_blob",
+                ]
                 if has_artwork:
-                    conn.executemany(
-                        """
-                        INSERT OR REPLACE INTO songs (
-                            uid, source, song_id, album_id, album_uid, display_order,
-                            raw_title, title, artist, album_title, primary_genre, genres_json,
-                            filename, comment, duration_ms, play_count, last_played,
-                            rating, song_type, your_record, search_blob, artwork_url
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        prepared_rows,
-                    )
-                else:
-                    conn.executemany(
-                        """
-                        INSERT OR REPLACE INTO songs (
-                            uid, source, song_id, album_id, album_uid, display_order,
-                            raw_title, title, artist, album_title, primary_genre, genres_json,
-                            filename, comment, duration_ms, play_count, last_played,
-                            rating, song_type, your_record, search_blob
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        prepared_rows,
-                    )
+                    insert_cols.append("artwork_url")
+                if has_added_at:
+                    insert_cols.append("added_at")
+                placeholders_sql = ", ".join("?" for _ in insert_cols)
+                conn.executemany(
+                    f"INSERT OR REPLACE INTO songs ({', '.join(insert_cols)}) VALUES ({placeholders_sql})",
+                    prepared_rows,
+                )
                 conn.execute(
                     """
                     UPDATE albums
@@ -588,27 +600,56 @@ class LibraryDB:
             finally:
                 conn.close()
 
-    def get_genre_songs(self, genre_id: str, limit: int = 200, offset: int = 0) -> Dict[str, Any]:
+    def get_genre_songs(
+        self,
+        genre_id: str,
+        limit: int = 200,
+        offset: int = 0,
+        sort: str = "popular",
+        source: str = "all",
+    ) -> Dict[str, Any]:
         with self._lock:
             conn = self._connect()
             try:
                 favs = {r["song_uid"] for r in conn.execute("SELECT song_uid FROM favorites")}
                 like_pat = f'%"{genre_id}"%'
-                total = conn.execute(
+                all_total = conn.execute(
                     "SELECT COUNT(*) FROM songs WHERE source != 'playlist' AND genres_json LIKE ?",
                     (like_pat,),
                 ).fetchone()[0]
+                added_count = conn.execute(
+                    "SELECT COUNT(*) FROM songs WHERE source = 'network' AND genres_json LIKE ?",
+                    (like_pat,),
+                ).fetchone()[0]
+
+                where_sql = "source = 'network' AND genres_json LIKE ?" if source == "network" else "source != 'playlist' AND genres_json LIKE ?"
+                total = added_count if source == "network" else all_total
+
+                if sort == "recent":
+                    order_sql = (
+                        "(CASE WHEN added_at > 0 THEN 2 WHEN source = 'network' THEN 1 ELSE 0 END) DESC, "
+                        "added_at DESC, album_id DESC, song_id DESC, LOWER(title) ASC"
+                    )
+                elif sort == "title":
+                    order_sql = "LOWER(title) ASC"
+                else:
+                    order_sql = "play_count DESC, LOWER(title) ASC"
+
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT * FROM songs
-                    WHERE source != 'playlist' AND genres_json LIKE ?
-                    ORDER BY play_count DESC, LOWER(title) ASC
+                    WHERE {where_sql}
+                    ORDER BY {order_sql}
                     LIMIT ? OFFSET ?
                     """,
                     (like_pat, limit, offset),
                 ).fetchall()
                 return {
                     "total": total,
+                    "all_total": all_total,
+                    "added_count": added_count,
+                    "sort": sort,
+                    "source": source,
                     "songs": [self._row_to_song(r, favs) for r in rows],
                 }
             finally:

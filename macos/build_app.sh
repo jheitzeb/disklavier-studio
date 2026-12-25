@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 APP_BUNDLE="$ROOT_DIR/Disklavier Studio.app"
 BUILD_TMP="$SCRIPT_DIR/build_tmp"
-VERSION="${VERSION:-1.0.2}"
+VERSION="${VERSION:-1.0.3}"
 DMG_PATH="$ROOT_DIR/Disklavier-Studio-v${VERSION}.dmg"
 
 rm -rf "$APP_BUNDLE" "$BUILD_TMP"

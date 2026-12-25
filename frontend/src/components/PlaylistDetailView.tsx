@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import {
   Play,
   Shuffle,
@@ -11,6 +11,9 @@ import {
   UploadCloud,
   ChevronLeft,
   ArrowUpDown,
+  Clock,
+  Heart,
+  Sparkles,
 } from 'lucide-react'
 import type { CustomPlaylist, Song } from '../types'
 import { api } from '../api'
@@ -48,9 +51,13 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
   const [editName, setEditName] = useState('')
   const [editDesc, setEditDesc] = useState('')
   const [addQuery, setAddQuery] = useState('')
+  const [addFilter, setAddFilter] = useState<'recent' | 'all' | 'network' | 'favorites'>('recent')
   const [addResults, setAddResults] = useState<Song[]>([])
+  const [recentSongs, setRecentSongs] = useState<Song[]>([])
+  const [favoriteSongs, setFavoriteSongs] = useState<Song[]>([])
   const [searching, setSearching] = useState(false)
   const [savingToPiano, setSavingToPiano] = useState(false)
+  const addSectionRef = useRef<HTMLDivElement | null>(null)
 
   const load = async () => {
     setLoading(true)
@@ -66,6 +73,8 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
 
   useEffect(() => {
     load()
+    api.getRecentlyAdded(40).then((r) => setRecentSongs(r.songs || [])).catch(() => {})
+    api.getFavorites().then((r) => setFavoriteSongs(r.songs || [])).catch(() => {})
   }, [playlistId])
 
   useEffect(() => {
@@ -74,17 +83,30 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
       setAddResults([])
       return
     }
+    if (addFilter === 'favorites') {
+      const ql = q.toLowerCase()
+      setAddResults(
+        favoriteSongs.filter(
+          (s) =>
+            s.title.toLowerCase().includes(ql) ||
+            (s.artist || '').toLowerCase().includes(ql) ||
+            (s.album_title || '').toLowerCase().includes(ql)
+        )
+      )
+      return
+    }
     const timer = window.setTimeout(async () => {
       setSearching(true)
       try {
-        const res = await api.search(q, 'all', 'all', 20)
+        const src = addFilter === 'network' || addFilter === 'recent' ? 'network' : 'all'
+        const res = await api.search(q, src, 'all', 25)
         setAddResults(res.songs)
       } finally {
         setSearching(false)
       }
     }, 150)
     return () => window.clearTimeout(timer)
-  }, [addQuery])
+  }, [addQuery, addFilter, favoriteSongs])
 
   if (loading || !playlist) {
     return <div className="py-16 text-center text-zinc-400 text-sm">Loading playlist...</div>
@@ -267,6 +289,13 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
             >
               <UploadCloud size={13} /> {savingToPiano ? 'Saving...' : 'Save to Piano'}
             </button>
+            <button
+              type="button"
+              onClick={() => addSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+              className="px-3 py-1.5 rounded-full bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/35 text-emerald-300 text-xs font-semibold flex items-center gap-1"
+            >
+              <Plus size={13} /> Add Songs
+            </button>
           </div>
 
           <div className="flex items-center gap-3">
@@ -335,16 +364,59 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
         )}
       </div>
 
-      {/* Inline "Add songs" fuzzy search */}
-      <div className="pt-5 mt-5 border-t border-white/8 space-y-3">
-        <div className="text-sm font-bold text-white">Add songs to this playlist</div>
+      {/* Inline "Add songs" with Recently Added, Filter Pills & Fuzzy Search */}
+      <div ref={addSectionRef} className="pt-5 mt-5 border-t border-white/8 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-sm font-bold text-white">Add songs to this playlist</div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: 'recent', label: 'Recently Added', icon: Clock },
+                { id: 'all', label: 'All Library', icon: Search },
+                { id: 'network', label: 'YouTube / Added', icon: Sparkles },
+                { id: 'favorites', label: 'Liked', icon: Heart },
+              ] as const
+            ).map((f) => {
+              const Icon = f.icon
+              const active = addFilter === f.id
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setAddFilter(f.id)}
+                  className={`px-2.5 py-1 rounded-full text-[11px] font-semibold flex items-center gap-1 border transition-colors ${
+                    active
+                      ? 'bg-emerald-500 text-zinc-950 border-emerald-400'
+                      : 'bg-white/6 hover:bg-white/12 text-zinc-300 border-white/10'
+                  }`}
+                >
+                  <Icon size={11} />
+                  <span>{f.label}</span>
+                </button>
+              )
+            })}
+          </div>
+        </div>
+
         <div className="relative max-w-lg">
           <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" />
           <input
             type="text"
             value={addQuery}
-            onChange={(e) => setAddQuery(e.target.value)}
-            placeholder="Search songs, artists, or genres..."
+            onChange={(e) => {
+              const v = e.target.value
+              setAddQuery(v)
+              if (v.trim() && addFilter === 'recent') {
+                setAddFilter('all')
+              }
+            }}
+            placeholder={
+              addFilter === 'network'
+                ? 'Filter your YouTube & uploaded songs...'
+                : addFilter === 'favorites'
+                ? 'Filter your liked songs...'
+                : 'Search all songs, artists, or genres...'
+            }
             className="w-full pl-9 pr-8 py-2 rounded-lg bg-white/[0.08] border border-white/10 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-emerald-400"
           />
           {addQuery && (
@@ -360,39 +432,85 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
 
         {searching && <div className="text-xs text-zinc-400">Searching...</div>}
 
-        {addResults.length > 0 && (
-          <div className="space-y-0.5">
-            {addResults.map((song) => (
-              <div
-                key={song.uid}
-                className="flex items-center gap-2.5 px-2 py-1.5 rounded-lg hover:bg-white/[0.06]"
-              >
-                <Artwork
-                  seed={song.album_title || song.title}
-                  src={song.artwork_url}
-                  genre={song.primary_genre}
-                  size="xs"
-                  rounded="sm"
-                />
-                <div className="min-w-0 flex-1">
-                  <div className="text-[14px] font-medium text-white truncate leading-tight">
-                    {song.title}
-                  </div>
-                  <div className="text-[12px] text-zinc-400 truncate leading-tight mt-0.5">
-                    {song.artist || song.album_title}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => handleAddTrack(song)}
-                  className="px-3 py-1 rounded-full bg-white/10 hover:bg-emerald-500 hover:text-zinc-950 text-white font-semibold text-xs flex items-center gap-1 transition-colors shrink-0"
-                >
-                  <Plus size={13} /> Add
-                </button>
+        {(() => {
+          const existingUids = new Set(songs.map((s) => s.uid))
+          const q = addQuery.trim()
+          const listToShow = q
+            ? addResults
+            : addFilter === 'favorites'
+            ? favoriteSongs.slice(0, 25)
+            : addFilter === 'recent' || addFilter === 'network'
+            ? recentSongs.slice(0, 25)
+            : []
+
+          if (!q && addFilter === 'all') {
+            return (
+              <div className="text-xs text-zinc-500">
+                Type a song, artist, or genre above, or tap <strong className="text-zinc-300">Recently Added</strong> for one-tap additions.
               </div>
-            ))}
-          </div>
-        )}
+            )
+          }
+
+          if (listToShow.length === 0 && !searching) {
+            return (
+              <div className="text-xs text-zinc-500">
+                {q
+                  ? `No matching songs found for "${q}".`
+                  : addFilter === 'favorites'
+                  ? 'No liked songs yet. Tap the heart on any song to save it here.'
+                  : 'No recently added YouTube or uploaded songs yet.'}
+              </div>
+            )
+          }
+
+          return (
+            <div className="space-y-0.5">
+              {!q && (addFilter === 'recent' || addFilter === 'network') && (
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 px-2 pb-1">
+                  Recently Added to Your Piano ({listToShow.length})
+                </div>
+              )}
+              {listToShow.map((song) => {
+                const alreadyIn = existingUids.has(song.uid)
+                return (
+                  <div
+                    key={song.uid}
+                    className="flex items-center gap-2.5 px-2 py-1.5 rounded-lg hover:bg-white/[0.06]"
+                  >
+                    <Artwork
+                      seed={song.album_title || song.title}
+                      src={song.artwork_url}
+                      genre={song.primary_genre}
+                      size="xs"
+                      rounded="sm"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[14px] font-medium text-white truncate leading-tight">
+                        {song.title}
+                      </div>
+                      <div className="text-[12px] text-zinc-400 truncate leading-tight mt-0.5">
+                        {song.artist || song.album_title}
+                      </div>
+                    </div>
+                    {alreadyIn ? (
+                      <span className="px-3 py-1 rounded-full bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 font-semibold text-xs flex items-center gap-1 shrink-0">
+                        <Check size={12} /> Added
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => handleAddTrack(song)}
+                        className="px-3 py-1 rounded-full bg-white/10 hover:bg-emerald-500 hover:text-zinc-950 text-white font-semibold text-xs flex items-center gap-1 transition-colors shrink-0"
+                      >
+                        <Plus size={13} /> Add
+                      </button>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )
+        })()}
       </div>
     </div>
   )

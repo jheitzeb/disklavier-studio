@@ -28,7 +28,7 @@ from .curated import (
 )
 from .db import DATA_DIR, LibraryDB
 from .httpdb import LibrarySyncManager, fetch_albums_for_source, fetch_songs_for_album
-from .metadata import GENRE_DEFINITIONS, normalize_search_text
+from .metadata import GENRE_DEFINITIONS, GENRE_MAP, classify_genres, normalize_search_text
 from .protocol import DisklavierClient, _get_local_ipv4, discover_disklavier_upnp
 from .queue_manager import QueueManager
 from .search import FuzzySearchIndex
@@ -100,19 +100,36 @@ initial_ip = db.get_setting("piano_ip", DEFAULT_PIANO_IP) or DEFAULT_PIANO_IP
 _auto_index_task: Optional[asyncio.Task] = None
 
 
-async def _auto_finish_pending_uploads() -> None:
-    """Automatically index any songs uploaded while the piano was playing as soon as playback stops/pauses."""
+def _has_pending_index() -> bool:
+    if _pending_upload_state.get("pending_refresh"):
+        return True
+    for j in yt_mgr.jobs.values():
+        if j.get("status") == "done" and j.get("midi_filename") and (j.get("needs_index") or not j.get("song_uid")):
+            return True
+    return False
+
+
+async def _auto_finish_pending_uploads(immediate: bool = False) -> None:
+    """Automatically index any songs uploaded while the piano was playing as soon as playback stops/pauses or between tracks."""
     try:
-        await asyncio.sleep(0.8)
+        if not immediate:
+            await asyncio.sleep(0.8)
         if piano.state.playback_status == "play":
             return
-        if not _pending_upload_state.get("pending_refresh"):
+        if not _has_pending_index():
             return
         files = list(_pending_upload_state.get("pending_files", []))
         pl_id = _pending_upload_state.get("pending_playlist_id")
-        await _finish_upload_and_index(files, pl_id, stop_if_playing=False)
+        await _finalize_network_index(files, pl_id, stop_if_playing=False)
     except Exception:
         pass
+
+
+async def _before_next_track_auto_index() -> None:
+    """Run right between tracks in a queue so newly processed YouTube/MIDI songs index automatically without interrupting playback."""
+    if not _has_pending_index():
+        return
+    await _auto_finish_pending_uploads(immediate=True)
 
 
 async def _resolve_all_pending_youtube_jobs() -> int:
@@ -145,7 +162,7 @@ async def _on_state_change(state_dict: Dict[str, Any]) -> None:
     await hub.broadcast("state", enriched)
     if (
         state_dict.get("playback_status") != "play"
-        and _pending_upload_state.get("pending_refresh")
+        and _has_pending_index()
         and (_auto_index_task is None or _auto_index_task.done())
     ):
         _auto_index_task = asyncio.create_task(_auto_finish_pending_uploads())
@@ -181,34 +198,196 @@ async def _on_update_change(state: Dict[str, Any]) -> None:
     await hub.broadcast("update", state)
 
 
-def _enrich_youtube_song_in_db(song_uid: str, job: Optional[Dict[str, Any]]) -> None:
-    """Apply clean YouTube title, artist/composer, duration, thumbnail, and search tokens onto the synced song row."""
-    if not song_uid or not job:
+def _classify_song_uid_in_db(
+    song_uid: str,
+    added_at: Optional[float] = None,
+    extra_text: str = "",
+    use_itunes: bool = True,
+) -> None:
+    """Automatically classify a song into Disklavier genres using artist, keywords, YouTube metadata, and iTunes genre lookup."""
+    if not song_uid:
         return
-    title = (job.get("title") or "").strip()
-    artist = (job.get("artist") or job.get("composer") or "").strip()
-    thumb = (job.get("thumbnail") or "").strip()
-    dur_ms = int(round(float(job.get("duration_sec") or 0) * 1000))
     with db._lock:
         conn = db._connect()
         try:
             row = conn.execute("SELECT * FROM songs WHERE uid = ?", (song_uid,)).fetchone()
             if not row:
                 return
-            new_title = title or row["title"]
-            new_artist = artist or row["artist"]
-            new_art = row["artwork_url"] or thumb
-            new_dur = row["duration_ms"] if (row["duration_ms"] or 0) > 0 else dur_ms
-            blob = normalize_search_text(
-                f"{new_title} {new_artist} {job.get('composer', '')} {row['album_title']} {row['filename']} youtube network"
-            )
+            row_dict = dict(row)
+        finally:
+            conn.close()
+
+    title = row_dict.get("title") or ""
+    artist = row_dict.get("artist") or ""
+    album_title = row_dict.get("album_title") or ""
+    filename = row_dict.get("filename") or ""
+    source = row_dict.get("source") or "network"
+
+    itunes_genre = ""
+    if use_itunes and (title or artist):
+        try:
+            itunes_genre = artwork_svc.lookup_itunes_genre(title, artist)
+        except Exception:
+            itunes_genre = ""
+
+    genres = classify_genres(
+        raw_genre="",
+        title=title,
+        artist=artist,
+        album_title=album_title,
+        source=source,
+        your_record=bool(row_dict.get("your_record")),
+        extra_text=f"{extra_text} {filename}".strip(),
+        external_genre=itunes_genre,
+    )
+    primary_genre = genres[0]
+    genre_names = " ".join(GENRE_MAP[g]["name"] for g in genres if g in GENRE_MAP)
+    existing_added = float(row_dict.get("added_at") or 0.0)
+    final_added = existing_added if existing_added > 0 else (float(added_at) if added_at and added_at > 0 else time.time())
+    blob = normalize_search_text(
+        f"{title} {artist} {album_title} {filename} {genre_names} {itunes_genre} {source}"
+    )
+
+    with db._lock:
+        conn = db._connect()
+        try:
             conn.execute(
-                "UPDATE songs SET title = ?, artist = ?, artwork_url = ?, duration_ms = ?, search_blob = ? WHERE uid = ?",
-                (new_title, new_artist, new_art, new_dur, blob, song_uid),
+                "UPDATE songs SET primary_genre = ?, genres_json = ?, added_at = ?, search_blob = ? WHERE uid = ?",
+                (primary_genre, json.dumps(genres), final_added, blob, song_uid),
             )
             conn.commit()
         finally:
             conn.close()
+
+
+def _enrich_youtube_song_in_db(song_uid: str, job: Optional[Dict[str, Any]]) -> None:
+    """Apply clean YouTube title, artist/composer, duration, thumbnail, automatic genre classification, and added_at onto the synced song row."""
+    if not song_uid or not job:
+        return
+    title = (job.get("title") or "").strip()
+    artist = (job.get("artist") or job.get("composer") or "").strip()
+    thumb = (job.get("thumbnail") or "").strip()
+    dur_ms = int(round(float(job.get("duration_sec") or 0) * 1000))
+    yt_extra = " ".join(
+        part
+        for part in (
+            job.get("raw_title") or "",
+            job.get("tags") or "",
+            job.get("categories") or "",
+            job.get("description") or "",
+            job.get("composer") or "",
+        )
+        if part
+    )
+    job_ts = float(job.get("finished_at") or job.get("created_at") or time.time())
+
+    with db._lock:
+        conn = db._connect()
+        try:
+            row = conn.execute("SELECT * FROM songs WHERE uid = ?", (song_uid,)).fetchone()
+            if not row:
+                return
+            row_dict = dict(row)
+        finally:
+            conn.close()
+
+    new_title = title or row_dict["title"]
+    new_artist = artist or row_dict["artist"]
+    new_art = row_dict.get("artwork_url") or thumb
+    new_dur = row_dict["duration_ms"] if (row_dict.get("duration_ms") or 0) > 0 else dur_ms
+
+    itunes_genre = ""
+    try:
+        itunes_genre = artwork_svc.lookup_itunes_genre(new_title, new_artist)
+    except Exception:
+        itunes_genre = ""
+
+    genres = classify_genres(
+        raw_genre="",
+        title=new_title,
+        artist=new_artist,
+        album_title=row_dict.get("album_title") or "",
+        source=row_dict.get("source") or "network",
+        your_record=bool(row_dict.get("your_record")),
+        extra_text=f"{yt_extra} {row_dict.get('filename') or ''}".strip(),
+        external_genre=itunes_genre,
+    )
+    primary_genre = genres[0]
+    genre_names = " ".join(GENRE_MAP[g]["name"] for g in genres if g in GENRE_MAP)
+    existing_added = float(row_dict.get("added_at") or 0.0)
+    final_added = existing_added if existing_added > 0 else job_ts
+
+    blob = normalize_search_text(
+        f"{new_title} {new_artist} {job.get('composer', '')} {row_dict['album_title']} {row_dict['filename']} {genre_names} {itunes_genre} youtube network"
+    )
+    with db._lock:
+        conn = db._connect()
+        try:
+            conn.execute(
+                """
+                UPDATE songs
+                SET title = ?, artist = ?, artwork_url = ?, duration_ms = ?,
+                    primary_genre = ?, genres_json = ?, added_at = ?, search_blob = ?
+                WHERE uid = ?
+                """,
+                (new_title, new_artist, new_art, new_dur, primary_genre, json.dumps(genres), final_added, blob, song_uid),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def _backfill_network_genres_and_dates() -> int:
+    """One-time gentle backfill so previously imported YouTube/network songs have accurate genres & added_at dates."""
+    yt_by_uid: Dict[str, Dict[str, Any]] = {}
+    yt_by_fn: Dict[str, Dict[str, Any]] = {}
+    for j in yt_mgr.list_jobs():
+        if j.get("status") == "done":
+            if j.get("song_uid"):
+                yt_by_uid[j["song_uid"]] = j
+            if j.get("midi_filename"):
+                yt_by_fn[j["midi_filename"].lower()] = j
+
+    with db._lock:
+        conn = db._connect()
+        try:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT uid, title, artist, album_title, filename, primary_genre, genres_json, added_at
+                    FROM songs
+                    WHERE source = 'network'
+                      AND (primary_genre = 'piano_solo' OR added_at <= 0)
+                    ORDER BY album_id DESC, song_id DESC
+                    """
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+
+    if not rows:
+        return 0
+
+    updated = 0
+    # Give undated legacy network songs a deterministic descending baseline timestamp so YouTube/new imports sort ahead of older curated songs
+    legacy_base = 1700000000.0
+    for idx, r in enumerate(rows):
+        uid = r["uid"]
+        fn_low = (r.get("filename") or "").lower()
+        yt_job = yt_by_uid.get(uid) or (yt_by_fn.get(fn_low) if fn_low else None)
+        if yt_job:
+            _enrich_youtube_song_in_db(uid, yt_job)
+            updated += 1
+        else:
+            fallback_ts = legacy_base + max(0, 10000 - idx)
+            # Only hit iTunes for songs still stuck in generic piano_solo (capped cleanly to avoid burst traffic)
+            use_itunes = (r.get("primary_genre") == "piano_solo") and updated < 60
+            _classify_song_uid_in_db(uid, added_at=fallback_ts, use_itunes=use_itunes)
+            updated += 1
+            if use_itunes and updated % 10 == 0:
+                time.sleep(0.2)
+    return updated
 
 
 def _add_song_to_youtube_playlists(song_uid: str, extra_playlist_id: Optional[int] = None) -> None:
@@ -250,6 +429,10 @@ async def _on_youtube_piano_uploaded(
         if job:
             _pending_upload_state.setdefault("pending_youtube_jobs", []).append(job.get("id"))
         return {"needs_index": True, "song_uid": ""}
+    if job:
+        job["progress"] = 97
+        job["message"] = "Indexing new song on your Disklavier..."
+        await yt_mgr._emit(job)
     song = await _sync_network_source_now(target_folder, target_filename)
     if song:
         loop = asyncio.get_running_loop()
@@ -413,6 +596,7 @@ queue_mgr = QueueManager(
     piano=piano,
     on_queue_change=_on_queue_change,
     verify_song_fn=_verify_network_song_before_play,
+    before_next_track_fn=_before_next_track_auto_index,
 )
 piano._on_track_finished = queue_mgr.on_piano_track_finished
 sync_mgr = LibrarySyncManager(db=db, on_progress=_on_sync_progress, on_complete=_on_sync_complete)
@@ -453,6 +637,19 @@ async def lifespan(_app: FastAPI):
     # Auto-start initial library sync if we have a piano IP and DB is empty or partially synced
     if piano.host and (stats["total_songs"] == 0 or stats["synced_albums"] < stats["total_albums"]):
         await sync_mgr.start_sync(piano.host, force_all=False)
+
+    async def _run_startup_genre_backfill() -> None:
+        await asyncio.sleep(3.5)
+        loop = asyncio.get_running_loop()
+        try:
+            changed = await loop.run_in_executor(None, _backfill_network_genres_and_dates)
+            if changed:
+                await loop.run_in_executor(None, search_index.refresh)
+                await hub.broadcast("library_updated", db.get_stats())
+        except Exception:
+            pass
+
+    asyncio.create_task(_run_startup_genre_backfill())
     yield
     await updater.stop()
     await piano.stop_client()
@@ -479,6 +676,7 @@ class PlayContextReq(BaseModel):
     playlist_id: Optional[int] = None
     artist: Optional[str] = None
     genre_id: Optional[str] = None
+    sort: Optional[str] = None
     start_song_uid: Optional[str] = None
     shuffle: bool = False
 
@@ -639,7 +837,7 @@ async def get_status():
             "hostname_url": f"http://{socket.gethostname()}:{SERVER_PORT}",
         },
         "app": {
-            "version": updater.state.get("current_version", "v1.0.2"),
+            "version": updater.state.get("current_version", "v1.0.3"),
             "commit": updater.state.get("current_commit", ""),
             "update_available": bool(updater.state.get("update_available", False)),
         },
@@ -726,6 +924,58 @@ async def get_home():
     }
 
 
+@app.get("/api/songs/recently-added")
+async def get_recently_added_songs(limit: int = Query(40, ge=1, le=200)):
+    """Return newest YouTube & uploaded network songs first for quick playlist building."""
+    seen: set[str] = set()
+    ordered: List[Dict[str, Any]] = []
+
+    # 1. Completed YouTube jobs in reverse-chronological order (newest first)
+    yt_jobs = [j for j in yt_mgr.list_jobs() if j.get("status") == "done" and (j.get("song_uid") or j.get("midi_filename"))]
+    yt_jobs.sort(key=lambda j: float(j.get("finished_at") or j.get("created_at") or 0.0), reverse=True)
+    for j in yt_jobs:
+        uid = j.get("song_uid") or ""
+        song = db.get_song_by_uid(uid) if uid else None
+        if not song and j.get("midi_filename"):
+            song = await _lookup_network_song_by_filename(j["midi_filename"])
+        if song and song["uid"] not in seen:
+            seen.add(song["uid"])
+            ordered.append(song)
+            if len(ordered) >= limit:
+                return {"songs": ordered}
+
+    # 2. Custom 'Added from YouTube' playlist tracks (newest added first)
+    for pl in db.list_custom_playlists():
+        if pl["name"].strip().lower() == "added from youtube":
+            full = db.get_custom_playlist(pl["id"])
+            for s in reversed(full.get("songs") or []) if full else []:
+                if s["uid"] not in seen:
+                    seen.add(s["uid"])
+                    ordered.append(s)
+                    if len(ordered) >= limit:
+                        return {"songs": ordered}
+
+    # 3. Remaining network (FromToPC) songs (newest album/song_id first)
+    with db._lock:
+        conn = db._connect()
+        try:
+            favs = {r["song_uid"] for r in conn.execute("SELECT song_uid FROM favorites")}
+            rows = conn.execute(
+                "SELECT * FROM songs WHERE source = 'network' ORDER BY album_id DESC, song_id DESC LIMIT ?",
+                (limit * 2,),
+            ).fetchall()
+            for r in rows:
+                if r["uid"] not in seen:
+                    seen.add(r["uid"])
+                    ordered.append(db._row_to_song(r, favs))
+                    if len(ordered) >= limit:
+                        break
+        finally:
+            conn.close()
+
+    return {"songs": ordered}
+
+
 @app.get("/api/search")
 async def search_library(
     q: str = Query("", min_length=0),
@@ -742,11 +992,17 @@ async def get_genres():
 
 
 @app.get("/api/genres/{genre_id}")
-async def get_genre_detail(genre_id: str, limit: int = 200, offset: int = 0):
+async def get_genre_detail(
+    genre_id: str,
+    limit: int = 200,
+    offset: int = 0,
+    sort: str = Query("popular"),
+    source: str = Query("all"),
+):
     meta = next((g for g in GENRE_DEFINITIONS if g["id"] == genre_id), None)
     if not meta:
         raise HTTPException(404, "Genre not found")
-    data = db.get_genre_songs(genre_id, limit=limit, offset=offset)
+    data = db.get_genre_songs(genre_id, limit=limit, offset=offset, sort=sort, source=source)
     albums = db.list_albums(genre=genre_id, sort="most_played", limit=40)
     return {"genre": meta, "albums": albums, **data}
 
@@ -985,7 +1241,12 @@ async def play_context(req: PlayContextReq):
     elif req.context_type == "genre" and req.genre_id:
         meta = next((g for g in GENRE_DEFINITIONS if g["id"] == req.genre_id), None)
         name = meta["name"] if meta else req.genre_id
-        songs = db.get_genre_songs(req.genre_id, limit=250)["songs"]
+        songs = db.get_genre_songs(
+            req.genre_id,
+            limit=250,
+            sort=req.sort or "popular",
+            source=req.source or "all",
+        )["songs"]
     elif req.context_type == "favorites":
         name = "Liked Songs"
         songs = db.list_favorites()
@@ -1438,12 +1699,17 @@ async def _finalize_network_index(
             finally:
                 conn.close()
 
-    # Fetch real album covers for uploaded songs (capped at 25 inline so upload returns quickly)
+    # Fetch real album covers and classify genres for uploaded songs (capped at 25 inline so upload returns quickly)
     if matched_songs:
+        upload_now = time.time()
         await loop.run_in_executor(
             None, artwork_svc.enrich_songs_and_albums, [s["uid"] for s in matched_songs[:25]]
         )
-        # Re-read with updated artwork_url
+        for idx, m in enumerate(matched_songs[:40]):
+            await loop.run_in_executor(
+                None, _classify_song_uid_in_db, m["uid"], upload_now, "", idx < 20
+            )
+        # Re-read with updated artwork_url and genres
         matched_songs = [s for s in (db.get_song_by_uid(m["uid"]) for m in matched_songs) if s]
 
     if playlist_id is not None and matched_songs:
