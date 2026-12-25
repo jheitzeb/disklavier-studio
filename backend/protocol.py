@@ -648,7 +648,8 @@ class DisklavierClient:
             return
 
         if tag == "remake_db":
-            if attrs.get("status") != "yet" and self._fileman_event is not None:
+            st = (attrs.get("status") or "").lower()
+            if st not in ("yet", "doing", "busy", "start", "running") and self._fileman_event is not None:
                 self._fileman_event.set()
             return
 

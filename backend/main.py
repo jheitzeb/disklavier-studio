@@ -161,6 +161,8 @@ def _add_song_to_youtube_playlists(song_uid: str, extra_playlist_id: Optional[in
     """Always add YouTube songs to 'Added from YouTube' (auto-creating if needed), plus any optional custom playlist."""
     if not song_uid:
         return
+    song_rec = db.get_song_by_uid(song_uid)
+    song_fn_low = (song_rec.get("filename") or "").lower() if song_rec else ""
     existing = db.list_custom_playlists()
     yt_pl = next((p for p in existing if p["name"].strip().lower() == "added from youtube"), None)
     if not yt_pl:
@@ -170,15 +172,17 @@ def _add_song_to_youtube_playlists(song_uid: str, extra_playlist_id: Optional[in
             "#10b981",
         )
     full_yt = db.get_custom_playlist(yt_pl["id"])
-    already = {s["uid"] for s in (full_yt.get("songs") or [])} if full_yt else set()
-    if song_uid not in already:
+    already_uids = {s["uid"] for s in (full_yt.get("songs") or [])} if full_yt else set()
+    already_fns = {(s.get("filename") or "").lower() for s in (full_yt.get("songs") or []) if s.get("filename")} if full_yt else set()
+    if song_uid not in already_uids and (not song_fn_low or song_fn_low not in already_fns):
         db.add_songs_to_custom_playlist(yt_pl["id"], [song_uid])
 
     if extra_playlist_id and extra_playlist_id != yt_pl["id"]:
         full_extra = db.get_custom_playlist(extra_playlist_id)
         if full_extra:
             extra_uids = {s["uid"] for s in (full_extra.get("songs") or [])}
-            if song_uid not in extra_uids:
+            extra_fns = {(s.get("filename") or "").lower() for s in (full_extra.get("songs") or []) if s.get("filename")}
+            if song_uid not in extra_uids and (not song_fn_low or song_fn_low not in extra_fns):
                 db.add_songs_to_custom_playlist(extra_playlist_id, [song_uid])
 
 
@@ -228,20 +232,25 @@ async def _lookup_network_song_by_filename(target_filename: str) -> Optional[Dic
 
 
 async def _sync_network_source_now(target_folder: str = "", target_filename: str = "") -> Optional[Dict[str, Any]]:
+    prev_album_count = len(db.list_albums(source="network", limit=500))
     await piano.refresh_network_db(wait_timeout=15.0)
     loop = asyncio.get_running_loop()
-    # Give the Mark IV HTTPDB a moment to finish committing all network_album rows (retry up to ~12s if target_filename isn't visible yet)
+    # Mark IV HTTPDB rebuilds network_album rows asynchronously; never delete cached albums mid-rebuild
+    # and poll until all previously known albums (plus target_filename if given) are visible.
     found_song: Optional[Dict[str, Any]] = None
-    for attempt in range(5):
+    for attempt in range(7):
         await asyncio.sleep(2.0 if attempt == 0 else 2.5)
         net_albums = await loop.run_in_executor(None, fetch_albums_for_source, piano.host, "network")
-        db.upsert_albums("network", net_albums)
+        if not net_albums:
+            continue
+        db.upsert_albums("network", net_albums, allow_delete=False)
         for alb in net_albums:
             await sync_mgr.sync_single_album(piano.host, "network", int(alb["album_id"]))
-        if not target_filename:
-            break
-        found_song = await _lookup_network_song_by_filename(target_filename)
-        if found_song:
+        if target_filename:
+            found_song = await _lookup_network_song_by_filename(target_filename)
+            if found_song and len(net_albums) >= prev_album_count:
+                break
+        elif len(net_albums) >= prev_album_count:
             break
     await loop.run_in_executor(None, enrich_network_songs_from_curated, db)
     await loop.run_in_executor(None, search_index.refresh)
@@ -1166,16 +1175,29 @@ async def _finalize_network_index(
         await piano.stop()
         await asyncio.sleep(0.9)
 
-    await piano.refresh_network_db()
-    # Give Mark IV embedded Linux time to scan new MIDI files on FromToPC
-    wait_sec = min(8.0, 2.5 + len(uploaded_filenames) * 0.08)
-    await asyncio.sleep(wait_sec)
-
+    prev_album_count = len(db.list_albums(source="network", limit=500))
+    await piano.refresh_network_db(wait_timeout=15.0)
+    # Give Mark IV embedded Linux time to finish committing all network_album rows; never delete mid-rebuild
     loop = asyncio.get_running_loop()
-    net_albums = await loop.run_in_executor(None, fetch_albums_for_source, piano.host, "network")
-    db.upsert_albums("network", net_albums)
-    for alb in net_albums:
-        await sync_mgr.sync_single_album(piano.host, "network", int(alb["album_id"]))
+    wait_sec = min(8.0, 2.5 + len(uploaded_filenames) * 0.08)
+    for attempt in range(5):
+        await asyncio.sleep(wait_sec if attempt == 0 else 2.5)
+        net_albums = await loop.run_in_executor(None, fetch_albums_for_source, piano.host, "network")
+        if not net_albums:
+            continue
+        db.upsert_albums("network", net_albums, allow_delete=False)
+        for alb in net_albums:
+            await sync_mgr.sync_single_album(piano.host, "network", int(alb["album_id"]))
+        if len(net_albums) >= prev_album_count:
+            if not uploaded_filenames:
+                break
+            found_any = False
+            for ufn in uploaded_filenames:
+                if await _lookup_network_song_by_filename(ufn):
+                    found_any = True
+                    break
+            if found_any:
+                break
 
     await loop.run_in_executor(None, enrich_network_songs_from_curated, db)
 

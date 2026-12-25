@@ -95,7 +95,9 @@ class LibraryDB:
                         playlist_id INTEGER NOT NULL REFERENCES custom_playlists(id) ON DELETE CASCADE,
                         song_uid TEXT NOT NULL,
                         position INTEGER NOT NULL,
-                        added_at REAL NOT NULL
+                        added_at REAL NOT NULL,
+                        song_filename TEXT NOT NULL DEFAULT '',
+                        song_source TEXT NOT NULL DEFAULT ''
                     );
                     CREATE INDEX IF NOT EXISTS idx_cpl_tracks ON custom_playlist_tracks(playlist_id, position);
 
@@ -115,6 +117,22 @@ class LibraryDB:
                         key TEXT PRIMARY KEY,
                         value TEXT NOT NULL
                     );
+                    """
+                )
+                # Lightweight schema migrations for existing DBs
+                cpl_cols = {r["name"] for r in conn.execute("PRAGMA table_info(custom_playlist_tracks)")}
+                if "song_filename" not in cpl_cols:
+                    conn.execute("ALTER TABLE custom_playlist_tracks ADD COLUMN song_filename TEXT NOT NULL DEFAULT ''")
+                if "song_source" not in cpl_cols:
+                    conn.execute("ALTER TABLE custom_playlist_tracks ADD COLUMN song_source TEXT NOT NULL DEFAULT ''")
+                # Backfill stable filename/source identifiers so playlists survive Disklavier network DB renumbering
+                conn.execute(
+                    """
+                    UPDATE custom_playlist_tracks
+                    SET song_filename = COALESCE((SELECT s.filename FROM songs s WHERE s.uid = custom_playlist_tracks.song_uid), ''),
+                        song_source = COALESCE((SELECT s.source FROM songs s WHERE s.uid = custom_playlist_tracks.song_uid), '')
+                    WHERE song_filename = ''
+                      AND EXISTS (SELECT 1 FROM songs s WHERE s.uid = custom_playlist_tracks.song_uid AND s.filename != '')
                     """
                 )
                 conn.commit()
@@ -144,7 +162,10 @@ class LibraryDB:
                 conn.close()
 
     # ---------- Albums & Songs Upsert ----------
-    def upsert_albums(self, source: str, albums: List[Dict[str, Any]]) -> None:
+    def upsert_albums(self, source: str, albums: List[Dict[str, Any]], allow_delete: bool = True) -> None:
+        if not albums:
+            # Never wipe cached albums if the piano returned an empty list (e.g. mid remake_db)
+            return
         now = time.time()
         with self._lock:
             conn = self._connect()
@@ -196,8 +217,8 @@ class LibraryDB:
                             prev_synced,
                         ),
                     )
-                # Remove deleted albums for this source
-                if seen_uids:
+                # Remove deleted albums for this source only when explicitly allowed
+                if allow_delete and seen_uids:
                     existing_uids = set(existing.keys())
                     to_delete = existing_uids - seen_uids
                     for del_uid in to_delete:
@@ -207,48 +228,180 @@ class LibraryDB:
             finally:
                 conn.close()
 
+    def _relink_custom_playlist_tracks_conn(
+        self, conn: sqlite3.Connection, source: str, uid_migrations: Optional[Dict[str, str]] = None
+    ) -> None:
+        """Keep custom playlists, favorites, and play history pointing at the right song_uid even when Mark IV renumbers network songs."""
+        # 1. Re-link custom_playlist_tracks atomically by row id (avoids chain-collision when 90:1->91:2 and 91:2->92:3)
+        fn_to_uid = {
+            (r["filename"] or "").lower(): r["uid"]
+            for r in conn.execute(
+                "SELECT uid, filename FROM songs WHERE source = ? AND filename != ''",
+                (source,),
+            )
+        }
+        track_rows = conn.execute(
+            "SELECT id, song_uid, song_filename, song_source FROM custom_playlist_tracks"
+        ).fetchall()
+        track_updates: List[tuple[str, int]] = []
+        for tr in track_rows:
+            target_uid = None
+            if tr["song_source"] == source and tr["song_filename"]:
+                target_uid = fn_to_uid.get((tr["song_filename"] or "").lower())
+            if not target_uid and uid_migrations and tr["song_uid"] in uid_migrations:
+                target_uid = uid_migrations[tr["song_uid"]]
+            if target_uid and target_uid != tr["song_uid"]:
+                track_updates.append((target_uid, tr["id"]))
+        if track_updates:
+            conn.executemany(
+                "UPDATE custom_playlist_tracks SET song_uid = ? WHERE id = ?",
+                track_updates,
+            )
+
+        # 2. Migrate favorites & play_history atomically (snapshot before writing so chains never collide)
+        if uid_migrations:
+            fav_rows = conn.execute("SELECT song_uid, created_at FROM favorites").fetchall()
+            fav_to_delete: List[tuple[str]] = []
+            fav_to_insert: List[tuple[str, float]] = []
+            for fr in fav_rows:
+                new_uid = uid_migrations.get(fr["song_uid"])
+                if new_uid and new_uid != fr["song_uid"]:
+                    fav_to_delete.append((fr["song_uid"],))
+                    fav_to_insert.append((new_uid, fr["created_at"]))
+            if fav_to_delete:
+                conn.executemany("DELETE FROM favorites WHERE song_uid = ?", fav_to_delete)
+                conn.executemany(
+                    "INSERT OR IGNORE INTO favorites(song_uid, created_at) VALUES(?, ?)",
+                    fav_to_insert,
+                )
+
+            hist_rows = conn.execute("SELECT id, song_uid FROM play_history").fetchall()
+            hist_updates = [
+                (uid_migrations[hr["song_uid"]], hr["id"])
+                for hr in hist_rows
+                if hr["song_uid"] in uid_migrations and uid_migrations[hr["song_uid"]] != hr["song_uid"]
+            ]
+            if hist_updates:
+                conn.executemany("UPDATE play_history SET song_uid = ? WHERE id = ?", hist_updates)
+
+        # 3. Backfill filename/source on any rows that now match songs
+        conn.execute(
+            """
+            UPDATE custom_playlist_tracks
+            SET song_filename = COALESCE((SELECT s.filename FROM songs s WHERE s.uid = custom_playlist_tracks.song_uid), ''),
+                song_source = COALESCE((SELECT s.source FROM songs s WHERE s.uid = custom_playlist_tracks.song_uid), '')
+            WHERE song_filename = ''
+              AND EXISTS (SELECT 1 FROM songs s WHERE s.uid = custom_playlist_tracks.song_uid AND s.filename != '')
+            """
+        )
+
     def replace_album_songs(self, source: str, album_id: int, songs: List[Dict[str, Any]], primary_artist: str = "", primary_genre: str = "") -> None:
+        if source == "network" and not songs:
+            # Mark IV HTTPDB transiently returns 0 songs during remake_db; never wipe cached network album songs on an empty response
+            return
         album_uid = f"{source}:{album_id}"
         with self._lock:
             conn = self._connect()
             try:
-                conn.execute("DELETE FROM songs WHERE album_uid = ?", (album_uid,))
-                conn.executemany(
-                    """
-                    INSERT OR REPLACE INTO songs (
-                        uid, source, song_id, album_id, album_uid, display_order,
-                        raw_title, title, artist, album_title, primary_genre, genres_json,
-                        filename, comment, duration_ms, play_count, last_played,
-                        rating, song_type, your_record, search_blob
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    [
-                        (
-                            s["uid"],
-                            s["source"],
-                            s["song_id"],
-                            s["album_id"],
-                            album_uid,
-                            s["display_order"],
-                            s["raw_title"],
-                            s["title"],
-                            s["artist"],
-                            s["album_title"],
-                            s["primary_genre"],
-                            json.dumps(s["genres"]),
-                            s["filename"],
-                            s["comment"],
-                            s["duration_ms"],
-                            s["play_count"],
-                            s["last_played"],
-                            s["rating"],
-                            s["song_type"],
-                            1 if s.get("your_record") else 0,
-                            s["search_blob"],
-                        )
-                        for s in songs
-                    ],
+                song_cols = {r["name"] for r in conn.execute("PRAGMA table_info(songs)")}
+                has_artwork = "artwork_url" in song_cols
+
+                # Snapshot prior metadata by filename so network re-indexing preserves durations, cover art, enriched titles, and playlist links
+                prev_by_fn: Dict[str, Dict[str, Any]] = {}
+                prev_by_uid: Dict[str, Dict[str, Any]] = {}
+                select_cols = (
+                    "uid, filename, title, artist, duration_ms, search_blob, artwork_url"
+                    if has_artwork
+                    else "uid, filename, title, artist, duration_ms, search_blob"
                 )
+                for r in conn.execute(
+                    f"SELECT {select_cols} FROM songs WHERE source = ? AND (album_uid = ? OR filename != '')",
+                    (source, album_uid),
+                ):
+                    rd = dict(r)
+                    prev_by_uid[rd["uid"]] = rd
+                    fn_low = (rd.get("filename") or "").lower()
+                    if fn_low:
+                        prev_by_fn[fn_low] = rd
+
+                uid_migrations: Dict[str, str] = {}
+                prepared_rows = []
+                for s in songs:
+                    fn_low = (s.get("filename") or "").lower()
+                    prev = prev_by_fn.get(fn_low) if fn_low else prev_by_uid.get(s["uid"])
+                    duration_ms = s["duration_ms"]
+                    title = s["title"]
+                    artist = s["artist"]
+                    search_blob = s["search_blob"]
+                    artwork_url = s.get("artwork_url", "")
+                    if prev:
+                        if prev["uid"] != s["uid"]:
+                            uid_migrations[prev["uid"]] = s["uid"]
+                        if (duration_ms or 0) <= 0 and (prev.get("duration_ms") or 0) > 0:
+                            duration_ms = prev["duration_ms"]
+                        if not artwork_url and prev.get("artwork_url"):
+                            artwork_url = prev["artwork_url"]
+                        # Preserve enriched YouTube/curated title & artist on network re-syncs
+                        if source == "network" and (prev.get("artwork_url") or (prev.get("duration_ms") or 0) > 0):
+                            if prev.get("title"):
+                                title = prev["title"]
+                            if prev.get("artist"):
+                                artist = prev["artist"]
+                            if prev.get("search_blob"):
+                                search_blob = prev["search_blob"]
+
+                    row_tuple = (
+                        s["uid"],
+                        s["source"],
+                        s["song_id"],
+                        s["album_id"],
+                        album_uid,
+                        s["display_order"],
+                        s["raw_title"],
+                        title,
+                        artist,
+                        s["album_title"],
+                        s["primary_genre"],
+                        json.dumps(s["genres"]),
+                        s["filename"],
+                        s["comment"],
+                        duration_ms,
+                        s["play_count"],
+                        s["last_played"],
+                        s["rating"],
+                        s["song_type"],
+                        1 if s.get("your_record") else 0,
+                        search_blob,
+                    )
+                    if has_artwork:
+                        row_tuple = row_tuple + (artwork_url,)
+                    prepared_rows.append(row_tuple)
+
+                conn.execute("DELETE FROM songs WHERE album_uid = ?", (album_uid,))
+                if has_artwork:
+                    conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO songs (
+                            uid, source, song_id, album_id, album_uid, display_order,
+                            raw_title, title, artist, album_title, primary_genre, genres_json,
+                            filename, comment, duration_ms, play_count, last_played,
+                            rating, song_type, your_record, search_blob, artwork_url
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        prepared_rows,
+                    )
+                else:
+                    conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO songs (
+                            uid, source, song_id, album_id, album_uid, display_order,
+                            raw_title, title, artist, album_title, primary_genre, genres_json,
+                            filename, comment, duration_ms, play_count, last_played,
+                            rating, song_type, your_record, search_blob
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        prepared_rows,
+                    )
                 conn.execute(
                     """
                     UPDATE albums
@@ -261,6 +414,7 @@ class LibraryDB:
                     """,
                     (len(songs), primary_artist, primary_artist, primary_genre, primary_genre, time.time(), album_uid),
                 )
+                self._relink_custom_playlist_tracks_conn(conn, source, uid_migrations)
                 conn.commit()
             finally:
                 conn.close()
@@ -627,9 +781,10 @@ class LibraryDB:
             try:
                 rows = conn.execute(
                     """
-                    SELECT p.*, COUNT(t.id) as song_count
+                    SELECT p.*, COUNT(s.uid) as song_count
                     FROM custom_playlists p
                     LEFT JOIN custom_playlist_tracks t ON t.playlist_id = p.id
+                    LEFT JOIN songs s ON s.uid = t.song_uid
                     GROUP BY p.id
                     ORDER BY p.updated_at DESC
                     """
@@ -755,9 +910,12 @@ class LibraryDB:
                 pos = max_pos
                 for uid in song_uids:
                     pos += 1
+                    srow = conn.execute("SELECT filename, source FROM songs WHERE uid = ?", (uid,)).fetchone()
+                    s_fn = srow["filename"] if srow else ""
+                    s_src = srow["source"] if srow else ""
                     conn.execute(
-                        "INSERT INTO custom_playlist_tracks(playlist_id, song_uid, position, added_at) VALUES(?, ?, ?, ?)",
-                        (playlist_id, uid, pos, now),
+                        "INSERT INTO custom_playlist_tracks(playlist_id, song_uid, position, added_at, song_filename, song_source) VALUES(?, ?, ?, ?, ?, ?)",
+                        (playlist_id, uid, pos, now, s_fn, s_src),
                     )
                 conn.execute("UPDATE custom_playlists SET updated_at = ? WHERE id = ?", (now, playlist_id))
                 conn.commit()
