@@ -2,6 +2,8 @@
 
 A modern, Spotify-style Mac app and local Wi-Fi controller for **Yamaha Disklavier Mark IV** pianos that lets you take any piano-oriented song or track with piano from YouTube, transcribe it locally, and play it on the real piano in your home. Everything runs **100% locally on your home network** with no cloud accounts, no subscriptions, and no API keys.
 
+![Disklavier Studio Home](docs/screenshot-home.png)
+
 ## Features
 
 - **Paste a YouTube URL & Play It on Your Piano:** Paste in a YouTube URL of any piano rendition (or any track with a piano playing on it) and play it right on your piano at home. Uses a built-in one-click setup for open-source local models (**Demucs** stem separation + **Transkun** + **ByteDance Kong** high-resolution piano transcription), packages a verified two-hand Disklavier Mark IV (`-ym4.MID`) file, uploads it straight to your piano over Wi-Fi, automatically saves it to an **Added from YouTube** playlist, and lets you monitor every stage live (**Downloading -> Stemming -> Transcribing -> Refining -> Mark IV -> Upload**).
@@ -12,6 +14,10 @@ A modern, Spotify-style Mac app and local Wi-Fi controller for **Yamaha Disklavi
 - **Live Acoustic Piano Controls:** Play/pause/stop/next/prev, interactive progress scrubber, Acoustic vs. Quiet Mode, Main Volume & full Balance Mixer (Voice, TG, Audio, Headphones, Mic), Tempo (50%-150%), Transpose (-12 to +12 semitones), Part Cancel (Left/Right/Pedal/Accompaniment), and Standby/Wake.
 - **Upload MIDI Files, Folders & ZIPs Over Wi-Fi:** Drag and drop `.MID`, `.MIDI`, `.ZIP`, or entire folders straight onto your piano's `FromToPC` network share (built-in pure-Python SMB1 uploader).
 - **Control From Every Phone, iPad & Mac in the House:** Point any iPhone or iPad camera on the same Wi-Fi at the QR code in **Piano Studio**, then tap **Share -> Add to Home Screen**.
+
+### Local YouTube-to-Piano Queue
+
+![Disklavier Studio YouTube Processing Queue](docs/screenshot-youtube-queue.png)
 
 ## Piano Compatibility
 
