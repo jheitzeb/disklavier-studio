@@ -37,6 +37,24 @@ def video_url(link):
     return 'https://www.youtube.com/watch?v=' + key
 
 
+def _find_js_runtime():
+    """Locate a JS runtime (prefer deno in the active venv) so yt-dlp can solve YouTube's n-challenge."""
+    import sys
+    venv_bin = Path(sys.executable).resolve().parent
+    candidates = [
+        ('deno', venv_bin / 'deno'),
+        ('deno', Path.home() / '.deno' / 'bin' / 'deno'),
+    ]
+    for name, p in candidates:
+        if p.is_file():
+            return f'{name}:{p}'
+    for name in ('deno', 'node', 'bun'):
+        found = shutil.which(name)
+        if found:
+            return f'{name}:{found}'
+    return ''
+
+
 def obtain(src, ref):
     path = Path(src).expanduser()
     if path.is_file():
@@ -45,15 +63,44 @@ def obtain(src, ref):
         return target, path.name
     link = video_url(src)
     print('Downloading audio from YouTube', flush=True)
-    result = subprocess.run(['yt-dlp', '--ignore-config', '--no-playlist', '--no-progress',
-                             '--no-simulate', '--print', 'after_move:filepath',
-                             '-f', 'bestaudio[ext=m4a]/bestaudio/best',
-                             '-o', str(ref / 'Original.%(ext)s'), link],
-                            text=True, stdout=subprocess.PIPE, check=True)
-    path = Path(result.stdout.strip().splitlines()[-1]).resolve()
-    if path.parent != ref.resolve() or not path.is_file():
-        raise ValueError('Could not locate downloaded recording')
-    return path, link
+    js_rt = _find_js_runtime()
+    base = [
+        'yt-dlp', '--ignore-config', '--no-playlist', '--no-progress',
+        '--no-simulate', '--print', 'after_move:filepath',
+        '--retries', '3', '--fragment-retries', '3', '--retry-sleep', '1',
+    ]
+    if js_rt:
+        base += ['--js-runtimes', js_rt, '--remote-components', 'ejs:github']
+
+    strategies = [
+        ['-f', 'bestaudio[ext=m4a]/bestaudio/best'],
+        ['--extractor-args', 'youtube:player_client=tv,web_safari,ios', '-f', 'bestaudio[ext=m4a]/bestaudio/best'],
+        ['--extractor-args', 'youtube:player_client=android_vr,mweb', '-f', 'bestaudio/best'],
+    ]
+
+    last_err = ''
+    for idx, extra in enumerate(strategies):
+        # Clean any partial file from a prior failed strategy
+        for leftover in ref.glob('Original.*'):
+            try:
+                leftover.unlink()
+            except OSError:
+                pass
+        if idx > 0:
+            print(f'Retrying YouTube download with fallback client ({idx + 1}/{len(strategies)})...', flush=True)
+        cmd = base + extra + ['-o', str(ref / 'Original.%(ext)s'), link]
+        result = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if result.stderr:
+            for line in result.stderr.strip().splitlines():
+                print(line, flush=True)
+        if result.returncode == 0 and result.stdout.strip():
+            cand = Path(result.stdout.strip().splitlines()[-1]).resolve()
+            if cand.parent == ref.resolve() and cand.is_file() and cand.stat().st_size > 1024:
+                return cand, link
+        err_lines = [ln.strip() for ln in (result.stderr or '').splitlines() if 'ERROR:' in ln]
+        last_err = err_lines[-1] if err_lines else (result.stderr.strip().splitlines()[-1] if result.stderr.strip() else f'yt-dlp exit {result.returncode}')
+
+    raise RuntimeError(f'YouTube download failed: {last_err}')
 
 
 def decode(path):

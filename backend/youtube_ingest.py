@@ -672,6 +672,28 @@ class YouTubeIngestManager:
             if job.get("status") == "cancelled":
                 return
 
+            # Step 1.5: Ensure deno JS runtime is installed in yt-venv so yt-dlp doesn't hit YouTube HTTP 403
+            if not is_local_file and VENV_PY.exists() and not (VENV_PY.parent / "deno").exists() and not shutil.which("deno", path=env["PATH"]):
+                try:
+                    self._log(job, "Installing Deno JS runtime for reliable YouTube downloads (one-time)...")
+                    await self._emit(job)
+                    uv_bin = shutil.which("uv", path=env["PATH"])
+                    if uv_bin:
+                        dcmd = [uv_bin, "pip", "install", "--python", str(VENV_PY), "deno"]
+                    else:
+                        dcmd = [str(VENV_PY), "-m", "pip", "install", "--quiet", "deno"]
+                    dproc = await asyncio.create_subprocess_exec(
+                        *dcmd,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.STDOUT,
+                        env=env,
+                    )
+                    await dproc.communicate()
+                    if (VENV_PY.parent / "deno").exists():
+                        self._log(job, "Installed Deno JS runtime cleanly.")
+                except Exception as deno_err:
+                    self._log(job, f"Deno auto-install note: {deno_err}")
+
             # Step 2: Run transcribe.py (download -> decode -> Demucs stem split -> Transkun -> Kong -> PIANO.MID)
             job["status"] = "downloading"
             job["stage"] = "downloading"
@@ -759,8 +781,16 @@ class YouTubeIngestManager:
 
             piano_mid = attempt_dir / "PIANO.MID"
             if rc != 0 or not piano_mid.exists():
-                tail = "\n".join(job.get("logs", [])[-10:])
-                raise RuntimeError(f"Transcription failed (exit {rc}):\n{tail}")
+                recent_logs = job.get("logs", [])[-25:]
+                reason = ""
+                for ln in reversed(recent_logs):
+                    low_ln = ln.lower()
+                    if "youtube download failed:" in low_ln or "http error" in low_ln or "error:" in low_ln or "runtimeerror:" in low_ln:
+                        reason = re.sub(r"^\[\d{2}:\d{2}:\d{2}\]\s*", "", ln).strip()
+                        break
+                tail = "\n".join(recent_logs[-8:])
+                headline = f"Transcription failed: {reason}" if reason else f"Transcription failed (exit {rc})"
+                raise RuntimeError(f"{headline}\n{tail}")
 
             # Step 3: Package into verified 2-hand Disklavier Mark IV -ym4.MID
             job["status"] = "packaging"
