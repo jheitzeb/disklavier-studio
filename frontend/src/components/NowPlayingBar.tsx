@@ -365,7 +365,14 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
 
   const progressPct = duration > 0 ? Math.min(100, (localTime / duration) * 100) : 0
   const accentColors = GENRE_COLORS[currentSong?.primary_genre || 'piano_solo'] || ['#2c3a4f', '#18202c']
-  const nextQueuedTitle = queue.up_next[0]?.title || ''
+  const activeQueueIdx =
+    currentSong && queue.items.length > 0
+      ? queue.items.findIndex((i) => i.queue_id === currentSong.queue_id || i.uid === currentSong.uid)
+      : queue.current_index
+  const nextQueuedTitle =
+    activeQueueIdx >= 0 && activeQueueIdx + 1 < queue.items.length
+      ? queue.items[activeQueueIdx + 1].title
+      : queue.up_next[0]?.title || ''
 
   return (
     <>

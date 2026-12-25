@@ -34,6 +34,8 @@ class QueueManager:
         self.shuffle: bool = False
         self.repeat_mode: str = "off"  # "off" | "all" | "one"
         self._lock_obj: Optional[asyncio.Lock] = None
+        self._load_seq: int = 0
+        self._pending_load_task: Optional[asyncio.Task] = None
 
     @property
     def _lock(self) -> asyncio.Lock:
@@ -94,7 +96,7 @@ class QueueManager:
             target = self.items[self.current_index]
 
         await self._emit()
-        return await self._load_target(target)
+        return await self._schedule_load(target, debounce_sec=0.0)
 
     async def play_single_song(self, song: Dict[str, Any]) -> bool:
         return await self.play_song_list([song], 0, context_name=song.get("album_title", ""), context_type="song", shuffle=False)
@@ -136,7 +138,7 @@ class QueueManager:
         if not target:
             return False
         await self._emit()
-        return await self._load_target(target)
+        return await self._schedule_load(target, debounce_sec=0.0)
 
     async def clear_up_next(self) -> Dict[str, Any]:
         async with self._lock:
@@ -187,11 +189,11 @@ class QueueManager:
             else:
                 return False
         await self._emit()
-        return await self._load_target(target)
+        return await self._schedule_load(target, debounce_sec=0.45)
 
     async def prev_track(self) -> bool:
-        # If more than 4 seconds into song, restart current song first
-        if self.piano.state.time_ms > 4000:
+        # If more than 4 seconds into song (and not mid-swipe-burst), restart current song first
+        if self.piano.state.playback_status == "play" and self.piano.state.time_ms > 4000:
             return await self.piano.seek(0)
         async with self._lock:
             if not self.items:
@@ -207,7 +209,7 @@ class QueueManager:
         if not target:
             return False
         await self._emit()
-        return await self._load_target(target)
+        return await self._schedule_load(target, debounce_sec=0.45)
 
     async def on_piano_track_finished(self) -> None:
         """Called automatically when the piano finishes playing the current track."""
@@ -232,15 +234,22 @@ class QueueManager:
             else:
                 return
         await self._emit()
-        await self._load_target(target)
+        await self._schedule_load(target, debounce_sec=0.0)
 
-    async def _load_target(self, song: Dict[str, Any]) -> bool:
-        # 1. Immediately stop whatever is currently playing so the old song stops right away
+    async def _schedule_load(self, song: Dict[str, Any], debounce_sec: float = 0.0) -> bool:
+        """Coalesce rapid swipes/skips so only the final target song ever gets loaded on the Disklavier."""
+        self._load_seq += 1
+        seq = self._load_seq
+        if self._pending_load_task and not self._pending_load_task.done():
+            self._pending_load_task.cancel()
+
+        # 1. Immediately stop whatever is currently playing (only once on the first skip/click)
         if self.piano.state.playback_status == "play":
             await self.piano.stop()
-            await asyncio.sleep(0.15)
+            if debounce_sec <= 0:
+                await asyncio.sleep(0.15)
 
-        # 2. Immediately broadcast loading state for the clicked song so every UI updates right away
+        # 2. Immediately broadcast loading state for the chosen track so every UI updates at 0ms
         self.piano.state.playback_status = "load"
         self.piano.state.time_ms = 0
         self.piano.state.source_id = song["source"]
@@ -249,11 +258,32 @@ class QueueManager:
         self.piano.state.song_id = int(song["song_id"])
         await self.piano._emit_state()
 
+        if debounce_sec > 0:
+            async def _delayed() -> None:
+                try:
+                    await asyncio.sleep(debounce_sec)
+                    if seq != self._load_seq:
+                        return
+                    await self._commit_load_now(song, seq)
+                except asyncio.CancelledError:
+                    return
+
+            self._pending_load_task = asyncio.create_task(_delayed())
+            return True
+
+        return await self._commit_load_now(song, seq)
+
+    async def _commit_load_now(self, song: Dict[str, Any], seq: int) -> bool:
+        if seq != self._load_seq:
+            return False
+
         # 3. Live-verify network songs against the piano's HTTPDB before sending <load_song>
         # so multi-Mac uploads or FromToPC renumbering can never play the wrong song.
         if self._verify_song_fn and song.get("source") == "network":
             try:
                 verified = await self._verify_song_fn(song)
+                if seq != self._load_seq:
+                    return False
                 if verified:
                     song.update(
                         {
@@ -266,9 +296,15 @@ class QueueManager:
                     )
             except Exception:
                 pass
+
+        if seq != self._load_seq:
+            return False
+
         # Ensure piano repeat is off for multi-track queues so finish triggers cleanly
         if self.repeat_mode != "one" and self.piano.state.playfunc.get("repeat") not in ("off", None):
             await self.piano.set_repeat("off")
+        if seq != self._load_seq:
+            return False
         self.db.record_play(song["uid"])
         return await self.piano.load_and_play(
             source_id=song["source"],

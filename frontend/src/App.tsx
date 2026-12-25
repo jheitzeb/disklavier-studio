@@ -212,6 +212,9 @@ export default function App() {
   const [playPending, setPlayPending] = useState(false)
   const [optimisticSong, setOptimisticSong] = useState<Song | null>(null)
   const playPendingTimer = useRef<number | null>(null)
+  const skipIndexRef = useRef<number | null>(null)
+  const skipDebounceRef = useRef<number | null>(null)
+  const skipStoppedRef = useRef<boolean>(false)
   const [toast, setToast] = useState<string | null>(null)
   const [appInfo, setAppInfo] = useState<{ version: string; commit: string; update_available: boolean } | null>(null)
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null)
@@ -321,7 +324,7 @@ export default function App() {
               prev
                 ? { ...prev, update_available: Boolean(msg.data?.update_available) }
                 : {
-                    version: msg.data?.current_version || 'v1.0.5',
+                    version: msg.data?.current_version || 'v1.0.6',
                     commit: msg.data?.current_commit || '',
                     update_available: Boolean(msg.data?.update_available),
                   }
@@ -445,10 +448,20 @@ export default function App() {
     }
   }, [pianoState.playback_status, pianoState.song_id, pianoState.current_song?.uid, queue.current?.uid, optimisticSong])
 
+  const cancelPendingSkipBurst = useCallback(() => {
+    if (skipDebounceRef.current) {
+      window.clearTimeout(skipDebounceRef.current)
+      skipDebounceRef.current = null
+    }
+    skipIndexRef.current = null
+    skipStoppedRef.current = false
+  }, [])
+
   const handlePlayContext = async (
     payload: Parameters<typeof api.playContext>[0],
     clickedSong?: Song
   ) => {
+    cancelPendingSkipBurst()
     if (clickedSong && clickedSong.uid === currentSongUid && !optimisticSong) {
       try {
         if (isPlaying) {
@@ -478,6 +491,7 @@ export default function App() {
   }
 
   const handlePlaySingle = async (song: Song) => {
+    cancelPendingSkipBurst()
     if (song.uid === currentSongUid && !optimisticSong) {
       try {
         if (isPlaying) {
@@ -503,30 +517,84 @@ export default function App() {
     }
   }
 
-  const handleNextTrack = useCallback(async () => {
-    const upcoming = queue.up_next[0] || (queue.repeat_mode === 'all' ? queue.items[0] : null)
-    triggerPlayPending(upcoming || null)
-    try {
-      await api.next()
-    } catch (err: any) {
-      setPlayPending(false)
-      setOptimisticSong(null)
-      notify(err?.message || 'Could not skip to next track')
-    }
-  }, [queue.up_next, queue.repeat_mode, queue.items, triggerPlayPending, notify])
+  const stepQueueDebounced = useCallback(
+    (delta: 1 | -1) => {
+      if (queue.items.length === 0) {
+        triggerPlayPending(null)
+        ;(delta === 1 ? api.next() : api.prev()).catch((err: any) => {
+          setPlayPending(false)
+          notify(err?.message || 'Could not skip track')
+        })
+        return
+      }
 
-  const handlePrevTrack = useCallback(async () => {
-    const prevSong =
-      pianoState.time_ms <= 4000 && queue.current_index > 0 ? queue.items[queue.current_index - 1] : null
-    if (prevSong) triggerPlayPending(prevSong)
-    try {
-      await api.prev()
-    } catch (err: any) {
-      setPlayPending(false)
-      setOptimisticSong(null)
-      notify(err?.message || 'Could not go to previous track')
-    }
-  }, [pianoState.time_ms, queue.current_index, queue.items, triggerPlayPending, notify])
+      // On Prev when not mid-burst and >4s into track, simply restart current track
+      if (delta === -1 && skipIndexRef.current === null && pianoState.playback_status === 'play' && pianoState.time_ms > 4000) {
+        api.seek(0).catch(() => {})
+        return
+      }
+
+      const baseIdx =
+        skipIndexRef.current !== null
+          ? skipIndexRef.current
+          : queue.current_index >= 0
+          ? queue.current_index
+          : 0
+
+      let targetIdx = baseIdx + delta
+      if (targetIdx >= queue.items.length) {
+        if (queue.repeat_mode === 'all') targetIdx = 0
+        else {
+          notify('End of queue')
+          return
+        }
+      } else if (targetIdx < 0) {
+        if (queue.repeat_mode === 'all') targetIdx = queue.items.length - 1
+        else targetIdx = 0
+      }
+
+      const targetSong = queue.items[targetIdx]
+      if (!targetSong) return
+
+      // 1. Immediately silence the old song ONCE on the first swipe of a burst
+      if (!skipStoppedRef.current && pianoState.playback_status === 'play') {
+        skipStoppedRef.current = true
+        api.stop().catch(() => {})
+      }
+
+      // 2. Immediately step the UI to the target song at 60fps with ZERO intermediate piano loads
+      skipIndexRef.current = targetIdx
+      triggerPlayPending(targetSong)
+
+      // 3. Wait 400ms after the user stops swiping, then send ONE single jump command to the piano
+      if (skipDebounceRef.current) window.clearTimeout(skipDebounceRef.current)
+      skipDebounceRef.current = window.setTimeout(async () => {
+        const finalIdx = skipIndexRef.current
+        skipDebounceRef.current = null
+        skipIndexRef.current = null
+        skipStoppedRef.current = false
+        if (finalIdx === null) return
+        const finalSong = queue.items[finalIdx]
+        if (!finalSong?.queue_id) return
+        try {
+          await api.jumpQueue(finalSong.queue_id)
+        } catch (err: any) {
+          setPlayPending(false)
+          setOptimisticSong(null)
+          notify(err?.message || 'Could not load song on piano')
+        }
+      }, 400)
+    },
+    [queue.items, queue.current_index, queue.repeat_mode, pianoState.playback_status, pianoState.time_ms, triggerPlayPending, notify]
+  )
+
+  const handleNextTrack = useCallback(() => {
+    stepQueueDebounced(1)
+  }, [stepQueueDebounced])
+
+  const handlePrevTrack = useCallback(() => {
+    stepQueueDebounced(-1)
+  }, [stepQueueDebounced])
 
   // Spotify desktop keyboard shortcuts: Space (Play/Pause), Cmd+K or / (Search), Cmd+Left/Right (Prev/Next)
   useEffect(() => {
