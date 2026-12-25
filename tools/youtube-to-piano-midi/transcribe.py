@@ -55,6 +55,19 @@ def _find_js_runtime():
     return ''
 
 
+def _yt_dlp_cmd():
+    """Always prefer the yt-dlp inside the active Python environment so stale Homebrew yt-dlp binaries never hijack PATH."""
+    import sys
+    venv_yt = Path(sys.executable).resolve().parent / 'yt-dlp'
+    if venv_yt.is_file():
+        return [str(venv_yt)]
+    try:
+        import yt_dlp  # noqa: F401
+        return [sys.executable, '-m', 'yt_dlp']
+    except ImportError:
+        return ['yt-dlp']
+
+
 def obtain(src, ref):
     path = Path(src).expanduser()
     if path.is_file():
@@ -64,8 +77,8 @@ def obtain(src, ref):
     link = video_url(src)
     print('Downloading audio from YouTube', flush=True)
     js_rt = _find_js_runtime()
-    base = [
-        'yt-dlp', '--ignore-config', '--no-playlist', '--no-progress',
+    base = _yt_dlp_cmd() + [
+        '--ignore-config', '--no-playlist', '--no-progress',
         '--no-simulate', '--print', 'after_move:filepath',
         '--retries', '3', '--fragment-retries', '3', '--retry-sleep', '1',
     ]

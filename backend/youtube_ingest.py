@@ -672,13 +672,14 @@ class YouTubeIngestManager:
             if job.get("status") == "cancelled":
                 return
 
-            # Step 1.5: Ensure deno JS runtime and up-to-date yt-dlp[default] (with yt-dlp-ejs) are installed
+            # Step 1.5: Ensure deno JS runtime and up-to-date yt-dlp[default] (with yt-dlp-ejs) are installed in VENV_PY
             if not is_local_file and VENV_PY.exists():
-                need_deno = not (VENV_PY.parent / "deno").exists() and not shutil.which("deno", path=env["PATH"])
+                need_deno = not (VENV_PY.parent / "deno").exists()
+                need_ytdlp = not (VENV_PY.parent / "yt-dlp").exists()
                 need_ejs = not (VENV_PY.parent.parent / "lib").exists() or not list(
                     (VENV_PY.parent.parent / "lib").glob("python*/site-packages/yt_dlp_ejs")
                 )
-                if need_deno or need_ejs:
+                if need_deno or need_ytdlp or need_ejs:
                     try:
                         self._log(job, "Updating yt-dlp[default] + Deno JS runtime for reliable YouTube downloads (one-time)...")
                         await self._emit(job)
