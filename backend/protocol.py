@@ -671,12 +671,14 @@ class DisklavierClient:
         if self.state.power == "standby":
             await self.set_power("on")
             await asyncio.sleep(1.0)
+        self._manual_stop_at = time.time()  # prevent old track's stop from triggering auto-advance
+        if self.state.playback_status == "play":
+            await self.send_raw("<stop />")
+            await asyncio.sleep(0.15)
         self._auto_play_on_loaded = auto_play
         self._was_playing = False
-        self._manual_stop_at = time.time()  # prevent old track's stop from triggering auto-advance
         src = source_id.lower()
         ok = await self.send_raw(f'<load_song source_id="{escape(src)}" album_id="{album_id}" sel_song_no="{sel_song_no}" />')
-        # Also send fallback play if already loaded quickly
         return ok
 
     async def play(self) -> bool:

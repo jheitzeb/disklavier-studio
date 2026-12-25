@@ -27,6 +27,16 @@ interface PlaylistDetailViewProps {
   onBack: () => void
   onDeleted: () => void
   onChanged: () => void
+  onPlayContext: (
+    payload: {
+      context_type: 'custom_playlist'
+      playlist_id: number
+      start_song_uid?: string
+      start_song_filename?: string
+      shuffle?: boolean
+    },
+    clickedSong?: Song
+  ) => void
   onMoreSong: (
     song: Song,
     playlistActions?: { onMoveUp?: () => void; onMoveDown?: () => void; onRemove?: () => void }
@@ -41,6 +51,7 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
   onBack,
   onDeleted,
   onChanged,
+  onPlayContext,
   onMoreSong,
   onNotify,
 }) => {
@@ -303,7 +314,7 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
               type="button"
               disabled={songs.length === 0}
               onClick={() =>
-                api.playContext({ context_type: 'custom_playlist', playlist_id: playlist.id, shuffle: true })
+                onPlayContext({ context_type: 'custom_playlist', playlist_id: playlist.id, shuffle: true })
               }
               title="Shuffle playlist"
               className="p-2 rounded-full text-zinc-300 hover:text-white disabled:opacity-40"
@@ -314,7 +325,10 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
               type="button"
               disabled={songs.length === 0}
               onClick={() =>
-                api.playContext({ context_type: 'custom_playlist', playlist_id: playlist.id, shuffle: false })
+                onPlayContext(
+                  { context_type: 'custom_playlist', playlist_id: playlist.id, shuffle: false },
+                  songs[0]
+                )
               }
               title="Play playlist"
               className="w-11 h-11 rounded-full bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-zinc-950 flex items-center justify-center shadow-lg shadow-emerald-500/25 active:scale-95 transition-transform"
@@ -342,12 +356,16 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
               isCurrent={currentSongUid === song.uid}
               isPlaying={isPlaying}
               onPlay={(s) =>
-                api.playContext({
-                  context_type: 'custom_playlist',
-                  playlist_id: playlist.id,
-                  start_song_uid: s.uid,
-                  shuffle: false,
-                })
+                onPlayContext(
+                  {
+                    context_type: 'custom_playlist',
+                    playlist_id: playlist.id,
+                    start_song_uid: s.uid,
+                    start_song_filename: s.filename,
+                    shuffle: false,
+                  },
+                  s
+                )
               }
               onMore={(s) =>
                 onMoreSong(s, {

@@ -42,6 +42,7 @@ interface NowPlayingBarProps {
   state: PianoState
   queue: QueueState
   loading?: boolean
+  optimisticSong?: Song | null
   onOpenControls: () => void
   onOpenQueue: () => void
   onToggleFavorite: (song: Song) => void
@@ -55,6 +56,7 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
   state,
   queue,
   loading = false,
+  optimisticSong = null,
   onOpenControls,
   onOpenQueue,
   onToggleFavorite,
@@ -73,20 +75,25 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
   const volGuardUntil = useRef<number>(0)
   const seekGuardUntil = useRef<number>(0)
 
-  const isPlaying = state.playback_status === 'play'
+  const isPlaying = !optimisticSong && state.playback_status === 'play'
   const isLoading =
     loading ||
+    Boolean(optimisticSong) ||
     state.playback_status === 'load' ||
     state.playback_status === 'loading' ||
     state.playback_status === 'loaded'
-  const currentSong = state.current_song || queue.current
+  const currentSong = optimisticSong || state.current_song || queue.current
   const duration = currentSong?.duration_ms || 0
 
   useEffect(() => {
+    if (optimisticSong) {
+      setLocalTime(0)
+      return
+    }
     if (!scrubbing && Date.now() > seekGuardUntil.current) {
       setLocalTime(state.time_ms)
     }
-  }, [state.time_ms, scrubbing])
+  }, [state.time_ms, scrubbing, optimisticSong])
 
   useEffect(() => {
     if (!isPlaying || scrubbing) return

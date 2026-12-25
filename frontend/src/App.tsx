@@ -210,6 +210,7 @@ export default function App() {
   const [playlistModalSong, setPlaylistModalSong] = useState<Song | null>(null)
   const [showCreatePlaylist, setShowCreatePlaylist] = useState(false)
   const [playPending, setPlayPending] = useState(false)
+  const [optimisticSong, setOptimisticSong] = useState<Song | null>(null)
   const playPendingTimer = useRef<number | null>(null)
   const [toast, setToast] = useState<string | null>(null)
   const [appInfo, setAppInfo] = useState<{ version: string; commit: string; update_available: boolean } | null>(null)
@@ -319,7 +320,7 @@ export default function App() {
               prev
                 ? { ...prev, update_available: Boolean(msg.data?.update_available) }
                 : {
-                    version: msg.data?.current_version || 'v1.0.3',
+                    version: msg.data?.current_version || 'v1.0.4',
                     commit: msg.data?.current_commit || '',
                     update_available: Boolean(msg.data?.update_available),
                   }
@@ -422,21 +423,32 @@ export default function App() {
     notify(playNext ? `Playing "${song.title}" next` : `Added "${song.title}" to Queue`)
   }
 
-  const triggerPlayPending = useCallback(() => {
+  const triggerPlayPending = useCallback((song?: Song | null) => {
     setPlayPending(true)
+    if (song) setOptimisticSong(song)
     if (playPendingTimer.current) window.clearTimeout(playPendingTimer.current)
-    playPendingTimer.current = window.setTimeout(() => setPlayPending(false), 6000)
+    playPendingTimer.current = window.setTimeout(() => {
+      setPlayPending(false)
+      setOptimisticSong(null)
+    }, 8000)
   }, [])
 
   useEffect(() => {
     if (pianoState.playback_status === 'play') {
-      setPlayPending(false)
-      if (playPendingTimer.current) window.clearTimeout(playPendingTimer.current)
+      const liveUid = pianoState.current_song?.uid || queue.current?.uid || ''
+      if (!optimisticSong || !liveUid || liveUid === optimisticSong.uid) {
+        setPlayPending(false)
+        setOptimisticSong(null)
+        if (playPendingTimer.current) window.clearTimeout(playPendingTimer.current)
+      }
     }
-  }, [pianoState.playback_status, pianoState.song_id])
+  }, [pianoState.playback_status, pianoState.song_id, pianoState.current_song?.uid, queue.current?.uid, optimisticSong])
 
-  const handlePlaySingle = async (song: Song) => {
-    if (song.uid === currentSongUid) {
+  const handlePlayContext = async (
+    payload: Parameters<typeof api.playContext>[0],
+    clickedSong?: Song
+  ) => {
+    if (clickedSong && clickedSong.uid === currentSongUid && !optimisticSong) {
       try {
         if (isPlaying) {
           await api.pause()
@@ -451,12 +463,41 @@ export default function App() {
         return
       }
     }
-    triggerPlayPending()
+    triggerPlayPending(clickedSong || null)
     try {
-      await api.playSong(song.uid)
-      notify(`Loading "${song.title}" on piano...`)
+      await api.playContext({
+        ...payload,
+        start_song_filename: payload.start_song_filename || clickedSong?.filename,
+      })
     } catch (err: any) {
       setPlayPending(false)
+      setOptimisticSong(null)
+      notify(err?.message || 'Could not play song on piano')
+    }
+  }
+
+  const handlePlaySingle = async (song: Song) => {
+    if (song.uid === currentSongUid && !optimisticSong) {
+      try {
+        if (isPlaying) {
+          await api.pause()
+          return
+        }
+        if (pianoState.playback_status === 'pause') {
+          await api.play()
+          return
+        }
+      } catch (err: any) {
+        notify(err?.message || 'Could not toggle playback')
+        return
+      }
+    }
+    triggerPlayPending(song)
+    try {
+      await api.playSong(song.uid)
+    } catch (err: any) {
+      setPlayPending(false)
+      setOptimisticSong(null)
       notify(err?.message || 'Could not play song on piano')
     }
   }
@@ -494,8 +535,8 @@ export default function App() {
     setActionSheetState({ song, playlistActions })
   }
 
-  const currentSongUid = pianoState.current_song?.uid || queue.current?.uid
-  const isPlaying = pianoState.playback_status === 'play'
+  const currentSongUid = optimisticSong?.uid || pianoState.current_song?.uid || queue.current?.uid
+  const isPlaying = !optimisticSong && pianoState.playback_status === 'play'
 
   const openArtist = (artist: string) => navigate({ view: 'artist', artist })
   const openAlbum = (source: string, albumId: number) => navigate({ view: 'album', source, albumId })
@@ -1462,11 +1503,14 @@ export default function App() {
                           isCurrent={currentSongUid === song.uid}
                           isPlaying={isPlaying}
                           onPlay={(s) =>
-                            api.playContext({
-                              context_type: 'artist',
-                              artist: artistDetail.artist,
-                              start_song_uid: s.uid,
-                            })
+                            handlePlayContext(
+                              {
+                                context_type: 'artist',
+                                artist: artistDetail.artist,
+                                start_song_uid: s.uid,
+                              },
+                              s
+                            )
                           }
                           onMore={(s) => openMoreSong(s)}
                         />
@@ -1595,13 +1639,16 @@ export default function App() {
                           isCurrent={currentSongUid === song.uid}
                           isPlaying={isPlaying}
                           onPlay={(s) =>
-                            api.playContext({
-                              context_type: 'genre',
-                              genre_id: genreDetail.genre.id,
-                              sort: genreSort,
-                              source: genreSource,
-                              start_song_uid: s.uid,
-                            })
+                            handlePlayContext(
+                              {
+                                context_type: 'genre',
+                                genre_id: genreDetail.genre.id,
+                                sort: genreSort,
+                                source: genreSource,
+                                start_song_uid: s.uid,
+                              },
+                              s
+                            )
                           }
                           onMore={(s) => openMoreSong(s)}
                         />
@@ -1794,12 +1841,15 @@ export default function App() {
                           isCurrent={currentSongUid === song.uid}
                           isPlaying={isPlaying}
                           onPlay={(s) =>
-                            api.playContext({
-                              context_type: 'album',
-                              source: albumDetail.album.source,
-                              album_id: albumDetail.album.album_id,
-                              start_song_uid: s.uid,
-                            })
+                            handlePlayContext(
+                              {
+                                context_type: 'album',
+                                source: albumDetail.album.source,
+                                album_id: albumDetail.album.album_id,
+                                start_song_uid: s.uid,
+                              },
+                              s
+                            )
                           }
                           onMore={(s) => openMoreSong(s)}
                         />
@@ -1911,6 +1961,7 @@ export default function App() {
                 onBack={() => navigate({ view: 'playlists' })}
                 onDeleted={() => navigate({ view: 'playlists' })}
                 onChanged={refreshHomeAndPlaylists}
+                onPlayContext={handlePlayContext}
                 onMoreSong={openMoreSong}
                 onNotify={notify}
               />
@@ -1970,7 +2021,9 @@ export default function App() {
                         showArtwork
                         isCurrent={currentSongUid === song.uid}
                         isPlaying={isPlaying}
-                        onPlay={(s) => api.playContext({ context_type: 'favorites', start_song_uid: s.uid })}
+                        onPlay={(s) =>
+                          handlePlayContext({ context_type: 'favorites', start_song_uid: s.uid }, s)
+                        }
                         onMore={(s) => openMoreSong(s)}
                       />
                     ))}
@@ -2118,6 +2171,7 @@ export default function App() {
         state={pianoState}
         queue={queue}
         loading={playPending}
+        optimisticSong={optimisticSong}
         onOpenControls={() => navigate({ view: 'controls' })}
         onOpenQueue={() => navigate({ view: 'queue' })}
         onToggleFavorite={handleToggleFavorite}

@@ -678,6 +678,7 @@ class PlayContextReq(BaseModel):
     genre_id: Optional[str] = None
     sort: Optional[str] = None
     start_song_uid: Optional[str] = None
+    start_song_filename: Optional[str] = None
     shuffle: bool = False
 
 
@@ -837,7 +838,7 @@ async def get_status():
             "hostname_url": f"http://{socket.gethostname()}:{SERVER_PORT}",
         },
         "app": {
-            "version": updater.state.get("current_version", "v1.0.3"),
+            "version": updater.state.get("current_version", "v1.0.4"),
             "commit": updater.state.get("current_commit", ""),
             "update_available": bool(updater.state.get("update_available", False)),
         },
@@ -1257,10 +1258,19 @@ async def play_context(req: PlayContextReq):
         raise HTTPException(404, "No songs to play in this collection")
 
     start_idx = 0
+    matched_start = False
     if req.start_song_uid:
         for i, s in enumerate(songs):
             if s["uid"] == req.start_song_uid:
                 start_idx = i
+                matched_start = True
+                break
+    if not matched_start and req.start_song_filename:
+        target_fn = req.start_song_filename.strip().lower()
+        for i, s in enumerate(songs):
+            if (s.get("filename") or "").strip().lower() == target_fn:
+                start_idx = i
+                matched_start = True
                 break
 
     _require_piano_connected()

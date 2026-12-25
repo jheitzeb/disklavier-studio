@@ -142,6 +142,7 @@ export const api = {
     genre_id?: string
     sort?: string
     start_song_uid?: string
+    start_song_filename?: string
     shuffle?: boolean
   }) => request('/api/play/context', { method: 'POST', body: JSON.stringify(payload) }),
 

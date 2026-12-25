@@ -235,7 +235,21 @@ class QueueManager:
         await self._load_target(target)
 
     async def _load_target(self, song: Dict[str, Any]) -> bool:
-        # Live-verify network songs against the piano's HTTPDB before sending <load_song>
+        # 1. Immediately stop whatever is currently playing so the old song stops right away
+        if self.piano.state.playback_status == "play":
+            await self.piano.stop()
+            await asyncio.sleep(0.15)
+
+        # 2. Immediately broadcast loading state for the clicked song so every UI updates right away
+        self.piano.state.playback_status = "load"
+        self.piano.state.time_ms = 0
+        self.piano.state.source_id = song["source"]
+        self.piano.state.album_id = int(song["album_id"])
+        self.piano.state.sel_song_no = int(song["display_order"])
+        self.piano.state.song_id = int(song["song_id"])
+        await self.piano._emit_state()
+
+        # 3. Live-verify network songs against the piano's HTTPDB before sending <load_song>
         # so multi-Mac uploads or FromToPC renumbering can never play the wrong song.
         if self._verify_song_fn and song.get("source") == "network":
             try:
