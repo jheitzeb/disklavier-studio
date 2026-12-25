@@ -34,6 +34,8 @@ VENV_PY = Path(
     )
 )
 WORK_ROOT = DATA_DIR / "youtube_jobs"
+MIDI_BACKUP_DIR = DATA_DIR / "midi_backup"
+UPLOADED_AUDIO_DIR = DATA_DIR / "uploaded_audio"
 CURATED_DIR = Path(os.environ.get("CURATED_PIANO_DIR", "")) if os.environ.get("CURATED_PIANO_DIR") else Path("/nonexistent-curated-dir")
 CURATED_JSON = Path(os.environ.get("CURATED_PIANO_JSON", "")) if os.environ.get("CURATED_PIANO_JSON") else Path("/nonexistent-curated.json")
 
@@ -448,7 +450,38 @@ class YouTubeIngestManager:
         if self._worker_task is None or self._worker_task.done():
             self._worker_task = asyncio.create_task(self._worker_loop())
 
+    def _cleanup_stale_work_dirs(self) -> int:
+        """Reclaim gigabytes of old WAV stems and downloaded audio left over from completed/failed jobs,
+        while preserving tiny (~18 KB) final -ym4.MID backups in DATA_DIR/midi_backup."""
+        if not WORK_ROOT.exists():
+            return 0
+        removed = 0
+        MIDI_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        for child in list(WORK_ROOT.iterdir()):
+            if not child.is_dir():
+                continue
+            # Never touch the currently running job's scratch folder
+            if self._active_job_id and child.name.startswith(self._active_job_id):
+                continue
+            try:
+                for mid in child.glob("Delivery/*-ym4.MID"):
+                    dest = MIDI_BACKUP_DIR / mid.name
+                    if not dest.exists():
+                        shutil.copy2(mid, dest)
+            except Exception:
+                pass
+            try:
+                shutil.rmtree(child, ignore_errors=True)
+                removed += 1
+            except Exception:
+                pass
+        return removed
+
     async def start(self) -> None:
+        try:
+            self._cleanup_stale_work_dirs()
+        except Exception:
+            pass
         self._ensure_worker()
         if self._queue and self._wake_event is not None:
             self._wake_event.set()
@@ -956,6 +989,13 @@ class YouTubeIngestManager:
             job["midi_filename"] = uploaded_fname
             self._log(job, f"Uploaded to piano folder '{job['target_folder']}/{uploaded_fname}'")
 
+            # Save a tiny (~18 KB) local backup of the final -ym4.MID before cleaning up large audio/WAV stems
+            try:
+                MIDI_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ym4_path, MIDI_BACKUP_DIR / uploaded_fname)
+            except Exception:
+                pass
+
             # Step 5: Sync into piano & app library (without interrupting playback if piano is playing)
             if self._on_piano_uploaded:
                 res = await self._on_piano_uploaded(job["target_folder"], uploaded_fname, job)
@@ -990,3 +1030,17 @@ class YouTubeIngestManager:
             job["finished_at"] = time.time()
             self._log(job, f"ERROR: {exc}")
             await self._emit(job)
+        finally:
+            # Always clean up downloaded audio, uncompressed Demucs WAV stems (~350MB-2GB/song),
+            # and intermediate artifacts once transcription finishes, fails, or is cancelled.
+            try:
+                shutil.rmtree(attempt_dir, ignore_errors=True)
+            except Exception:
+                pass
+            # Also clean up temporary uploaded audio files inside DATA_DIR/uploaded_audio
+            try:
+                src_p = Path(os.path.expanduser(job.get("url", ""))).resolve()
+                if UPLOADED_AUDIO_DIR.exists() and UPLOADED_AUDIO_DIR.resolve() in src_p.parents:
+                    src_p.unlink(missing_ok=True)
+            except Exception:
+                pass
