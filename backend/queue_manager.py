@@ -99,6 +99,23 @@ class QueueManager:
         return await self._schedule_load(target, debounce_sec=0.0)
 
     async def play_single_song(self, song: Dict[str, Any]) -> bool:
+        # Load the rest of the song's album/folder into the queue (just like Spotify)
+        # so swiping Next/Prev from any song works across multiple tracks!
+        album_songs: List[Dict[str, Any]] = []
+        if song.get("source") and song.get("album_id") is not None:
+            try:
+                album_songs = self.db.get_album_songs(song["source"], int(song["album_id"]))
+            except Exception:
+                album_songs = []
+        if album_songs and any(s["uid"] == song["uid"] for s in album_songs):
+            start_idx = next(i for i, s in enumerate(album_songs) if s["uid"] == song["uid"])
+            return await self.play_song_list(
+                album_songs,
+                start_index=start_idx,
+                context_name=song.get("album_title", ""),
+                context_type="album",
+                shuffle=False,
+            )
         return await self.play_song_list([song], 0, context_name=song.get("album_title", ""), context_type="song", shuffle=False)
 
     async def add_to_queue(self, song: Dict[str, Any], play_next: bool = False) -> Dict[str, Any]:
@@ -210,7 +227,7 @@ class QueueManager:
             else:
                 return False
         await self._emit()
-        return await self._schedule_load(target, debounce_sec=0.45)
+        return await self._schedule_load(target, debounce_sec=0.85)
 
     async def prev_track(self) -> bool:
         # If more than 4 seconds into song (and not mid-swipe-burst), restart current song first
@@ -230,7 +247,7 @@ class QueueManager:
         if not target:
             return False
         await self._emit()
-        return await self._schedule_load(target, debounce_sec=0.45)
+        return await self._schedule_load(target, debounce_sec=0.85)
 
     async def on_piano_track_finished(self) -> None:
         """Called automatically when the piano finishes playing the current track."""

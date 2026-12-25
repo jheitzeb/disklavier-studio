@@ -218,6 +218,7 @@ export default function App() {
   const skipIndexRef = useRef<number | null>(null)
   const skipDebounceRef = useRef<number | null>(null)
   const skipStoppedRef = useRef<boolean>(false)
+  const skipBrowsingRef = useRef<boolean>(false)
   const [toast, setToast] = useState<string | null>(null)
   const [appInfo, setAppInfo] = useState<{ version: string; commit: string; update_available: boolean } | null>(null)
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null)
@@ -327,7 +328,7 @@ export default function App() {
               prev
                 ? { ...prev, update_available: Boolean(msg.data?.update_available) }
                 : {
-                    version: msg.data?.current_version || 'v1.0.7',
+                    version: msg.data?.current_version || 'v1.0.8',
                     commit: msg.data?.current_commit || '',
                     update_available: Boolean(msg.data?.update_available),
                   }
@@ -474,6 +475,14 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    // Only clear skipIndexRef once the server queue actually catches up to our chosen index (and we aren't actively browsing)
+    if (!skipBrowsingRef.current && skipIndexRef.current !== null && queue.current_index === skipIndexRef.current) {
+      skipIndexRef.current = null
+    }
+  }, [queue.current_index])
+
+  useEffect(() => {
+    if (skipBrowsingRef.current) return
     if (pianoState.playback_status === 'play') {
       const liveUid = pianoState.current_song?.uid || queue.current?.uid || ''
       if (!optimisticSong || !liveUid || liveUid === optimisticSong.uid) {
@@ -491,6 +500,7 @@ export default function App() {
     }
     skipIndexRef.current = null
     skipStoppedRef.current = false
+    skipBrowsingRef.current = false
   }, [])
 
   const handlePlayContext = async (
@@ -553,6 +563,31 @@ export default function App() {
     }
   }
 
+  const commitPendingSkipNow = useCallback(async () => {
+    if (skipDebounceRef.current) {
+      window.clearTimeout(skipDebounceRef.current)
+      skipDebounceRef.current = null
+    }
+    const finalIdx = skipIndexRef.current
+    skipBrowsingRef.current = false
+    skipStoppedRef.current = false
+    if (finalIdx === null) return
+    const finalSong = queue.items[finalIdx]
+    if (!finalSong?.queue_id) {
+      skipIndexRef.current = null
+      return
+    }
+    triggerPlayPending(finalSong)
+    try {
+      await api.jumpQueue(finalSong.queue_id)
+    } catch (err: any) {
+      skipIndexRef.current = null
+      setPlayPending(false)
+      setOptimisticSong(null)
+      notify(err?.message || 'Could not load song on piano')
+    }
+  }, [queue.items, triggerPlayPending, notify])
+
   const stepQueueDebounced = useCallback(
     (delta: 1 | -1) => {
       if (queue.items.length === 0) {
@@ -598,30 +633,27 @@ export default function App() {
         api.stop().catch(() => {})
       }
 
-      // 2. Immediately step the UI to the target song at 60fps with ZERO intermediate piano loads
+      // 2. Immediately step the UI at 60fps — keep skipIndexRef locked so fast/medium swipes NEVER snap back
       skipIndexRef.current = targetIdx
-      triggerPlayPending(targetSong)
-
-      // 3. Wait 400ms after the user stops swiping, then send ONE single jump command to the piano
-      if (skipDebounceRef.current) window.clearTimeout(skipDebounceRef.current)
-      skipDebounceRef.current = window.setTimeout(async () => {
-        const finalIdx = skipIndexRef.current
-        skipDebounceRef.current = null
-        skipIndexRef.current = null
-        skipStoppedRef.current = false
-        if (finalIdx === null) return
-        const finalSong = queue.items[finalIdx]
-        if (!finalSong?.queue_id) return
-        try {
-          await api.jumpQueue(finalSong.queue_id)
-        } catch (err: any) {
+      skipBrowsingRef.current = true
+      setOptimisticSong(targetSong)
+      setPlayPending(true)
+      if (playPendingTimer.current) window.clearTimeout(playPendingTimer.current)
+      playPendingTimer.current = window.setTimeout(() => {
+        if (!skipBrowsingRef.current) {
           setPlayPending(false)
           setOptimisticSong(null)
-          notify(err?.message || 'Could not load song on piano')
+          skipIndexRef.current = null
         }
-      }, 400)
+      }, 10000)
+
+      // 3. Wait 900ms after the user finishes swiping through songs, then send ONE single jump to the piano
+      if (skipDebounceRef.current) window.clearTimeout(skipDebounceRef.current)
+      skipDebounceRef.current = window.setTimeout(() => {
+        commitPendingSkipNow()
+      }, 900)
     },
-    [queue.items, queue.current_index, queue.repeat_mode, pianoState.playback_status, pianoState.time_ms, triggerPlayPending, notify]
+    [queue.items, queue.current_index, queue.repeat_mode, pianoState.playback_status, pianoState.time_ms, triggerPlayPending, commitPendingSkipNow, notify]
   )
 
   const handleNextTrack = useCallback(() => {

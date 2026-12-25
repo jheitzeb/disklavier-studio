@@ -81,12 +81,11 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
   const [heartPop, setHeartPop] = useState(false)
   // Mobile mini-player swipe-to-skip & swipe-up-to-expand state
   const [miniDx, setMiniDx] = useState(0)
-  const [miniExiting, setMiniExiting] = useState<'left' | 'right' | null>(null)
   const [trackEnterDir, setTrackEnterDir] = useState<'left' | 'right' | null>(null)
+  const [swipeAnimKey, setSwipeAnimKey] = useState(0)
   // Expanded sheet drag-to-dismiss & album-art swipe-to-skip state
   const [sheetDy, setSheetDy] = useState(0)
   const [artDx, setArtDx] = useState(0)
-  const [artExiting, setArtExiting] = useState<'left' | 'right' | null>(null)
 
   const miniTouch = useRef<{ x: number; y: number; t: number; axis: 'x' | 'y' | null; swiped: boolean }>({
     x: 0,
@@ -135,7 +134,7 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
 
   const triggerTrackEnter = (dir: 'left' | 'right') => {
     setTrackEnterDir(dir)
-    window.setTimeout(() => setTrackEnterDir(null), 300)
+    setSwipeAnimKey((k) => k + 1)
   }
 
   // Mini bar touch handlers (Spotify mobile horizontal swipe to skip + swipe up to expand)
@@ -176,28 +175,20 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
     }
 
     if (miniTouch.current.axis === 'x') {
-      const goNext = miniDx < -52 || (dx < -28 && velocity > 0.35)
-      const goPrev = miniDx > 52 || (dx > 28 && velocity > 0.35)
+      const goNext = miniDx < -46 || (dx < -24 && velocity > 0.3)
+      const goPrev = miniDx > 46 || (dx > 24 && velocity > 0.3)
       if (goNext) {
-        try { navigator.vibrate?.(12) } catch { /* ignore */ }
-        setMiniExiting('left')
-        window.setTimeout(() => {
-          triggerNext()
-          setMiniExiting(null)
-          setMiniDx(0)
-          triggerTrackEnter('right')
-        }, 165)
+        try { navigator.vibrate?.(10) } catch { /* ignore */ }
+        setMiniDx(0)
+        triggerNext()
+        triggerTrackEnter('right')
         return
       }
       if (goPrev) {
-        try { navigator.vibrate?.(12) } catch { /* ignore */ }
-        setMiniExiting('right')
-        window.setTimeout(() => {
-          triggerPrev()
-          setMiniExiting(null)
-          setMiniDx(0)
-          triggerTrackEnter('left')
-        }, 165)
+        try { navigator.vibrate?.(10) } catch { /* ignore */ }
+        setMiniDx(0)
+        triggerPrev()
+        triggerTrackEnter('left')
         return
       }
     }
@@ -260,24 +251,16 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
     const endX = e.changedTouches[0]?.clientX ?? artTouch.current.x
     const dx = endX - artTouch.current.x
     const velocity = Math.abs(dx) / Math.max(1, Date.now() - artTouch.current.t)
-    if (artDx < -58 || (dx < -30 && velocity > 0.35)) {
-      try { navigator.vibrate?.(12) } catch { /* ignore */ }
-      setArtExiting('left')
-      window.setTimeout(() => {
-        triggerNext()
-        setArtExiting(null)
-        setArtDx(0)
-        triggerTrackEnter('right')
-      }, 170)
-    } else if (artDx > 58 || (dx > 30 && velocity > 0.35)) {
-      try { navigator.vibrate?.(12) } catch { /* ignore */ }
-      setArtExiting('right')
-      window.setTimeout(() => {
-        triggerPrev()
-        setArtExiting(null)
-        setArtDx(0)
-        triggerTrackEnter('left')
-      }, 170)
+    if (artDx < -50 || (dx < -26 && velocity > 0.3)) {
+      try { navigator.vibrate?.(10) } catch { /* ignore */ }
+      setArtDx(0)
+      triggerNext()
+      triggerTrackEnter('right')
+    } else if (artDx > 50 || (dx > 26 && velocity > 0.3)) {
+      try { navigator.vibrate?.(10) } catch { /* ignore */ }
+      setArtDx(0)
+      triggerPrev()
+      triggerTrackEnter('left')
     } else {
       setArtDx(0)
     }
@@ -429,6 +412,7 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
 
           <div className="flex-1 flex flex-col items-center justify-center max-w-sm mx-auto w-full gap-4">
             <div
+              key={`art-${swipeAnimKey}`}
               onTouchStart={onArtTouchStart}
               onTouchMove={onArtTouchMove}
               onTouchEnd={onArtTouchEnd}
@@ -440,13 +424,9 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
                   : ''
               }`}
               style={{
-                transform: artExiting
-                  ? `translateX(${artExiting === 'left' ? '-115%' : '115%'}) rotate(${artExiting === 'left' ? '-6deg' : '6deg'})`
-                  : artDx !== 0
-                  ? `translateX(${artDx}px) rotate(${artDx * 0.03}deg)`
-                  : undefined,
-                opacity: artExiting ? 0 : artDx !== 0 ? Math.max(0.45, 1 - Math.abs(artDx) / 260) : 1,
-                transition: artDx !== 0 && !artExiting ? 'none' : 'transform 0.2s ease-out, opacity 0.2s ease-out',
+                transform: artDx !== 0 ? `translateX(${artDx}px) rotate(${artDx * 0.03}deg)` : undefined,
+                opacity: artDx !== 0 ? Math.max(0.45, 1 - Math.abs(artDx) / 260) : 1,
+                transition: artDx !== 0 ? 'none' : 'transform 0.18s ease-out, opacity 0.18s ease-out',
               }}
             >
               <Artwork
@@ -716,8 +696,9 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
           )}
 
           <div className="flex items-center gap-2.5 px-2.5 py-2">
-            {/* Sliding track info area (moves smoothly with finger on horizontal swipe) */}
+            {/* Sliding track info area (moves smoothly with finger on horizontal swipe — 0ms non-blocking flicks!) */}
             <div
+              key={`mini-${swipeAnimKey}`}
               className={`flex items-center gap-2.5 min-w-0 flex-1 ${
                 trackEnterDir === 'right'
                   ? 'animate-track-in-right'
@@ -726,13 +707,9 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
                   : ''
               }`}
               style={{
-                transform: miniExiting
-                  ? `translateX(${miniExiting === 'left' ? '-115%' : '115%'})`
-                  : miniDx !== 0
-                  ? `translateX(${miniDx}px)`
-                  : undefined,
-                opacity: miniExiting ? 0 : miniDx !== 0 ? Math.max(0.32, 1 - Math.abs(miniDx) / 145) : 1,
-                transition: miniDx !== 0 && !miniExiting ? 'none' : 'transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease',
+                transform: miniDx !== 0 ? `translateX(${miniDx}px)` : undefined,
+                opacity: miniDx !== 0 ? Math.max(0.32, 1 - Math.abs(miniDx) / 145) : 1,
+                transition: miniDx !== 0 ? 'none' : 'transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.16s ease',
               }}
             >
               <div className="relative shrink-0">
