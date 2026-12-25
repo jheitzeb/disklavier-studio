@@ -1,0 +1,419 @@
+"""Metadata cleaning, artist extraction, and genre classification for Disklavier libraries."""
+
+from __future__ import annotations
+
+import re
+from typing import Dict, List, Tuple
+
+GENRE_DEFINITIONS: List[Dict[str, str]] = [
+    {"id": "holiday", "name": "Holiday & Christmas", "color": "#b91c1c", "accent": "#f87171"},
+    {"id": "classical", "name": "Classical", "color": "#4338ca", "accent": "#818cf8"},
+    {"id": "jazz", "name": "Jazz & Standards", "color": "#0f766e", "accent": "#2dd4bf"},
+    {"id": "broadway", "name": "Broadway & Musicals", "color": "#9333ea", "accent": "#c084fc"},
+    {"id": "pop", "name": "Pop & Contemporary", "color": "#db2777", "accent": "#f472b6"},
+    {"id": "rock_oldies", "name": "Classic Rock & Oldies", "color": "#d97706", "accent": "#fbbf24"},
+    {"id": "film_disney", "name": "Film & Disney", "color": "#0284c7", "accent": "#38bdf8"},
+    {"id": "new_age", "name": "New Age & Relaxing", "color": "#059669", "accent": "#34d399"},
+    {"id": "country_folk", "name": "Country & Folk", "color": "#b45309", "accent": "#fb923c"},
+    {"id": "family", "name": "Family & Recordings", "color": "#be123c", "accent": "#fda4af"},
+    {"id": "piano_solo", "name": "Piano Solo & Easy Listening", "color": "#334155", "accent": "#94a3b8"},
+]
+
+GENRE_MAP = {g["id"]: g for g in GENRE_DEFINITIONS}
+
+KNOWN_ARTISTS: Dict[str, Tuple[str, str]] = {
+    # Canonical artist -> (Canonical display name, primary genre_id)
+    "beatles": ("The Beatles", "rock_oldies"),
+    "the beatles": ("The Beatles", "rock_oldies"),
+    "beatlemania": ("The Beatles", "rock_oldies"),
+    "adele": ("Adele", "pop"),
+    "alicia keys": ("Alicia Keys", "pop"),
+    "abba": ("ABBA", "pop"),
+    "elton john": ("Elton John", "pop"),
+    "billy joel": ("Billy Joel", "rock_oldies"),
+    "barry manilow": ("Barry Manilow", "pop"),
+    "norah jones": ("Norah Jones", "jazz"),
+    "andrea bocelli": ("Andrea Bocelli", "classical"),
+    "andrew lloyd webber": ("Andrew Lloyd Webber", "broadway"),
+    "floyd cramer": ("Floyd Cramer", "country_folk"),
+    "al jolson": ("Al Jolson", "jazz"),
+    "bon iver": ("Bon Iver", "pop"),
+    "vikingur olafsson": ("Vikingur Olafsson", "classical"),
+    "chopin": ("Frederic Chopin", "classical"),
+    "frederic chopin": ("Frederic Chopin", "classical"),
+    "f. chopin": ("Frederic Chopin", "classical"),
+    "beethoven": ("Ludwig van Beethoven", "classical"),
+    "ludwig van beethoven": ("Ludwig van Beethoven", "classical"),
+    "l.v. beethoven": ("Ludwig van Beethoven", "classical"),
+    "mozart": ("Wolfgang Amadeus Mozart", "classical"),
+    "w.a. mozart": ("Wolfgang Amadeus Mozart", "classical"),
+    "bach": ("Johann Sebastian Bach", "classical"),
+    "j.s. bach": ("Johann Sebastian Bach", "classical"),
+    "debussy": ("Claude Debussy", "classical"),
+    "claude debussy": ("Claude Debussy", "classical"),
+    "rachmaninoff": ("Sergei Rachmaninoff", "classical"),
+    "rachmaninov": ("Sergei Rachmaninoff", "classical"),
+    "schubert": ("Franz Schubert", "classical"),
+    "f.p. schubert": ("Franz Schubert", "classical"),
+    "liszt": ("Franz Liszt", "classical"),
+    "brahms": ("Johannes Brahms", "classical"),
+    "tchaikovsky": ("Pyotr Ilyich Tchaikovsky", "classical"),
+    "satie": ("Erik Satie", "classical"),
+    "erik satie": ("Erik Satie", "classical"),
+    "vivaldi": ("Antonio Vivaldi", "classical"),
+    "handel": ("George Frideric Handel", "classical"),
+    "schumann": ("Robert Schumann", "classical"),
+    "mendelssohn": ("Felix Mendelssohn", "classical"),
+    "ravel": ("Maurice Ravel", "classical"),
+    "prokofiev": ("Sergei Prokofiev", "classical"),
+    "haydn": ("Joseph Haydn", "classical"),
+    "gershwin": ("George Gershwin", "jazz"),
+    "george gershwin": ("George Gershwin", "jazz"),
+    "cole porter": ("Cole Porter", "jazz"),
+    "duke ellington": ("Duke Ellington", "jazz"),
+    "bill evans": ("Bill Evans", "jazz"),
+    "oscar peterson": ("Oscar Peterson", "jazz"),
+    "dave brubeck": ("Dave Brubeck", "jazz"),
+    "frank sinatra": ("Frank Sinatra", "jazz"),
+    "nat king cole": ("Nat King Cole", "jazz"),
+    "tony bennett": ("Tony Bennett", "jazz"),
+    "scott joplin": ("Scott Joplin", "jazz"),
+    "george winston": ("George Winston", "new_age"),
+    "yiruma": ("Yiruma", "new_age"),
+    "ludovico einaudi": ("Ludovico Einaudi", "new_age"),
+    "einaudi": ("Ludovico Einaudi", "new_age"),
+    "jim brickman": ("Jim Brickman", "new_age"),
+    "david lanz": ("David Lanz", "new_age"),
+    "yanni": ("Yanni", "new_age"),
+    "richard clayderman": ("Richard Clayderman", "new_age"),
+    "coldplay": ("Coldplay", "pop"),
+    "ed sheeran": ("Ed Sheeran", "pop"),
+    "taylor swift": ("Taylor Swift", "pop"),
+    "john legend": ("John Legend", "pop"),
+    "celine dion": ("Celine Dion", "pop"),
+    "whitney houston": ("Whitney Houston", "pop"),
+    "carpenters": ("The Carpenters", "pop"),
+    "the carpenters": ("The Carpenters", "pop"),
+    "elvis presley": ("Elvis Presley", "rock_oldies"),
+    "elvis": ("Elvis Presley", "rock_oldies"),
+    "queen": ("Queen", "rock_oldies"),
+    "eagles": ("Eagles", "rock_oldies"),
+    "simon & garfunkel": ("Simon & Garfunkel", "rock_oldies"),
+    "simon and garfunkel": ("Simon & Garfunkel", "rock_oldies"),
+    "stevie wonder": ("Stevie Wonder", "pop"),
+    "ray charles": ("Ray Charles", "jazz"),
+    "beach boys": ("The Beach Boys", "rock_oldies"),
+    "the beach boys": ("The Beach Boys", "rock_oldies"),
+    "rolling stones": ("The Rolling Stones", "rock_oldies"),
+    "fleetwood mac": ("Fleetwood Mac", "rock_oldies"),
+    "john williams": ("John Williams", "film_disney"),
+    "hans zimmer": ("Hans Zimmer", "film_disney"),
+    "henry mancini": ("Henry Mancini", "film_disney"),
+    "burt bacharach": ("Burt Bacharach", "pop"),
+    "rodgers & hammerstein": ("Rodgers & Hammerstein", "broadway"),
+    "stephen sondheim": ("Stephen Sondheim", "broadway"),
+    "irving berlin": ("Irving Berlin", "jazz"),
+    "jerry lee lewis": ("Jerry Lee Lewis", "rock_oldies"),
+    "johnny cash": ("Johnny Cash", "country_folk"),
+    "willie nelson": ("Willie Nelson", "country_folk"),
+    "john denver": ("John Denver", "country_folk"),
+    "james taylor": ("James Taylor", "country_folk"),
+    "carole king": ("Carole King", "rock_oldies"),
+    "neil diamond": ("Neil Diamond", "rock_oldies"),
+    "barbra streisand": ("Barbra Streisand", "broadway"),
+    "michael buble": ("Michael Buble", "jazz"),
+    "diana krall": ("Diana Krall", "jazz"),
+    "harry connick": ("Harry Connick Jr.", "jazz"),
+    "piano guys": ("The Piano Guys", "pop"),
+    "the piano guys": ("The Piano Guys", "pop"),
+    "max richter": ("Max Richter", "new_age"),
+    "nils frahm": ("Nils Frahm", "new_age"),
+    "olafur arnalds": ("Olafur Arnalds", "new_age"),
+    "joe hisaishi": ("Joe Hisaishi", "film_disney"),
+    "nobuo uematsu": ("Nobuo Uematsu", "film_disney"),
+}
+
+GENRE_KEYWORDS: List[Tuple[str, List[str]]] = [
+    ("holiday", [
+        "christmas", "xmas", "holiday", "noel", "santa", "jingle", "silent night",
+        "o holy night", "winter wonderland", "sleigh", "carol", "yuletide", "nutcracker",
+        "frosty", "rudolph", "white christmas", "manger", "bethlehem", "sacred", "hymn",
+        "gospel", "ave maria", "hallelujah", "joy to the world", "deck the halls",
+        "silver bells", "let it snow", "chestnuts", "feliz navidad", "hanukkah",
+        "seasons greetings", "tis the season", "advent",
+    ]),
+    ("broadway", [
+        "broadway", "musical", "showtune", "show tune", "phantom of the opera",
+        "les miserables", "les mis", "cats", "wicked", "west side story",
+        "sound of music", "42nd street", "fiddler", "my fair lady", "oklahoma",
+        "south pacific", "cabaret", "chicago", "hamilton", "mama mia", "mamma mia",
+        "evita", "miss saigon", "chorus line", "webber", "sondheim", "rodgers",
+        "hammerstein", "bernstein", "theatrical", "stage",
+    ]),
+    ("film_disney", [
+        "disney", "pixar", "movie", "cinema", "film", "soundtrack", "theme from",
+        "star wars", "harry potter", "titanic", "jurassic", "lord of the rings",
+        "frozen", "lion king", "aladdin", "beauty and the beast", "little mermaid",
+        "cinderella", "toy story", "up theme", "la la land", "godfather", "james bond",
+        "007", "schindler", "amelie", "interstellar", "inception", "ghibli", "miyazaki",
+        "studio ghibli", "hollywood", "oscar", "academy award", "motion picture",
+    ]),
+    ("jazz", [
+        "jazz", "swing", "blues", "ragtime", "boogie", "bebop", "bossa", "samba",
+        "lounge", "cocktail", "standards", "great american songbook", "big band",
+        "sinatra", "gershwin", "ellington", "brubeck", "peterson", "evans", "joplin",
+        "take five", "autumn leaves", "misty", "fly me to the moon", "blue moon",
+        "summertime", "all the things you are", "round midnight", "as time goes by",
+        "unforgettable", "stardust", "lullaby of birdland", "contemporary jazz",
+        "smooth jazz", "stride", "improvisation", "ballad",
+    ]),
+    ("classical", [
+        "classical", "classics", "sonata", "concerto", "prelude", "nocturne", "etude",
+        "waltz", "valse", "mazurka", "polonaise", "impromptu", "rhapsody", "symphony",
+        "fugue", "toccata", "invention", "bagatelle", "arabesque", "clair de lune",
+        "gymnopedie", "gnossienne", "canon in d", "pachelbel", "fur elise", "moonlight",
+        "pathetique", "op.", "opus", "bwv", "k.", "hob.", "d.", "aria", "arias",
+        "opera", "italian art", "baroque", "romantic", "chamber", "chopin", "beethoven",
+        "mozart", "bach", "debussy", "rachmaninoff", "schubert", "liszt", "brahms",
+        "tchaikovsky", "satie", "vivaldi", "handel", "schumann", "mendelssohn", "ravel",
+        "haydn", "prokofiev", "scarlatti", "albeniz", "granados", "grieg", "dvorak",
+    ]),
+    ("rock_oldies", [
+        "50s", "50's", "60s", "60's", "70s", "70's", "80s", "80's", "oldies",
+        "classic rock", "rock and roll", "rock & roll", "rock around", "motown",
+        "beatles", "beatlemania", "elvis", "queen", "eagles", "billy joel",
+        "rolling stones", "beach boys", "fleetwood mac", "led zeppelin", "pink floyd",
+        "bohemian rhapsody", "hotel california", "stairway", "yesterday", "let it be",
+        "hey jude", "imagine", "piano man", "good vibrations", "california dreamin",
+        "doo wop", "jukebox", "golden oldies",
+    ]),
+    ("pop", [
+        "pop", "top 40", "hits", "contemporary", "adele", "alicia keys", "abba",
+        "elton john", "barry manilow", "coldplay", "ed sheeran", "taylor swift",
+        "john legend", "celine dion", "whitney houston", "carpenters", "stevie wonder",
+        "bon iver", "piano guys", "billboard", "chart", "90s", "90's", "2000s",
+        "modern", "love songs", "ballads", "romantic hits",
+    ]),
+    ("new_age", [
+        "new age", "relaxing", "relaxation", "ambient", "meditation", "spa",
+        "sleep", "lullaby", "lullabies", "peaceful", "tranquil", "calm", "zen",
+        "winston", "yiruma", "einaudi", "brickman", "lanz", "yanni", "clayderman",
+        "river flows in you", "nuvole bianche", "kiss the rain", "solitude",
+        "reflections", "whisper", "twilight", "evening", "sunset", "moonlight mood",
+    ]),
+    ("country_folk", [
+        "country", "folk", "americana", "bluegrass", "western", "nashville",
+        "floyd cramer", "johnny cash", "willie nelson", "john denver", "james taylor",
+        "patsy cline", "dolly parton", "hank williams", "irish", "celtic", "scottish",
+        "traditional", "americana", "campfire",
+    ]),
+]
+
+JUNK_COMMENT_PATTERNS = re.compile(
+    r"^(floppy|cd|usb|midi|smf\d*|other|ps|pspa|demo|test|\d+|none|n/a|unknown|yamaha.*)$",
+    re.IGNORECASE,
+)
+
+
+def clean_display_title(raw: str, filename: str = "") -> str:
+    """Clean raw Disklavier title strings into crisp display titles."""
+    t = (raw or "").strip()
+    if not t and filename:
+        t = re.sub(r"\.(mid|midi|fil|esx|wav|mp3)$", "", filename, flags=re.IGNORECASE)
+        t = re.sub(r"^\d{1,3}[\s._-]+", "", t)
+        t = t.replace("_", " ")
+    # Remove leading slashes from network/user paths
+    t = t.lstrip("/")
+    # Remove trailing -ym4 / -ym3 markers
+    t = re.sub(r"\s*[-_]ym\d+$", "", t, flags=re.IGNORECASE)
+    # Remove trailing .mid/.midi
+    t = re.sub(r"\.(mid|midi)$", "", t, flags=re.IGNORECASE)
+    # Collapse excessive spaces (PianoSoft often pads titles with 5-15 spaces)
+    t = re.sub(r"\s{2,}", " ", t).strip()
+    # Strip wrapping quotes if entire string is quoted
+    if len(t) >= 2 and t[0] == '"' and t[-1] == '"':
+        t = t[1:-1].strip()
+    return t or "Untitled"
+
+
+def clean_album_title(raw: str) -> str:
+    t = (raw or "").strip().lstrip("/")
+    t = re.sub(r"\s{2,}", " ", t).strip()
+    return t or "Untitled Album"
+
+
+def canonicalize_artist(raw: str) -> str:
+    s = (raw or "").strip()
+    s = re.sub(r"\s*[-_]ym\d+$", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s{2,}", " ", s).strip(" -/|:")
+    if not s or len(s) < 2:
+        return ""
+    low = s.lower()
+    if low in KNOWN_ARTISTS:
+        return KNOWN_ARTISTS[low][0]
+    # Check if ends with common junk words
+    if JUNK_COMMENT_PATTERNS.match(s):
+        return ""
+    return s
+
+
+def extract_artist_from_album(album_title: str) -> str:
+    """Infer artist from album names like 'Adele Playlist', 'Beatles Selections Vol 1', 'PD 1003 - Floyd Cramer'."""
+    t = clean_album_title(album_title)
+    low = t.lower()
+
+    # Check known artists directly inside album title
+    for key, (canon, _) in sorted(KNOWN_ARTISTS.items(), key=lambda kv: -len(kv[0])):
+        if re.search(r"\b" + re.escape(key) + r"\b", low):
+            return canon
+
+    # Pattern: "<Name> Selections..." / "<Name> Playlist" / "<Name> Arias" / "<Name> Favorites"
+    m = re.match(
+        r"^([A-Za-z][A-Za-z\s.&']{2,35}?)\s+(?:Selections?|Playlist|Arias|Favorites?|Collection|Hits|Songs|Classics|Vol\.?\s*\d+)",
+        t,
+        re.IGNORECASE,
+    )
+    if m:
+        candidate = m.group(1).strip()
+        # Reject generic album starters
+        generic = {
+            "sample", "best", "best of", "assorted", "miscellaneous", "piano", "favorite",
+            "christmas", "holiday", "jazz", "classical", "broadway", "pop", "rock",
+            "country", "disney", "movie", "film", "romantic", "love", "easy", "soft",
+            "50s", "60s", "70s", "80s", "90s", "50's", "60's", "70's", "80's", "90's",
+            "top", "great", "golden", "new age", "contemporary", "sacred", "wedding",
+            "dinner", "cocktail", "italian", "french", "irish", "american", "modern",
+            "music", "my", "our", "all", "new", "old", "the", "a",
+        }
+        if candidate.lower() not in generic and not re.match(r"^\d+('?s)?$", candidate):
+            return canonicalize_artist(candidate)
+
+    return ""
+
+
+def parse_song_title_and_artist(
+    raw_title: str,
+    raw_comment: str,
+    raw_subtitle: str,
+    album_title: str,
+    filename: str = "",
+) -> Tuple[str, str]:
+    """Return (display_title, artist) cleanly parsed from Disklavier song fields."""
+    title = clean_display_title(raw_title, filename)
+    artist = ""
+
+    # 1. Comment field often stores the artist/composer cleanly on PianoSoft / playlists
+    cmnt = (raw_comment or "").strip()
+    if cmnt and not JUNK_COMMENT_PATTERNS.match(cmnt) and len(cmnt) <= 60:
+        # Ignore comments that look like file paths or long sentences
+        if "/" not in cmnt and "\\" not in cmnt and len(cmnt.split()) <= 7:
+            artist = canonicalize_artist(cmnt)
+
+    # 2. Check for "Title - Artist" or "Title / Artist" in title
+    if " - " in title:
+        parts = [p.strip() for p in title.split(" - ") if p.strip()]
+        if len(parts) >= 2:
+            # Handle "Caruso - Andrea Bocelli - Italian" -> title="Caruso", artist="Andrea Bocelli"
+            # Handle "At the Janoshida Fairground - Vikingur Olafsson" -> title, artist
+            cand_artist = parts[1]
+            # Avoid treating "PD 2004 - Beatlemania" or "Part 1" or "Op. 90" as artist
+            if not re.match(r"^(part|vol|no\.?|op\.?|book|act|scene|mvmt|movement|\d+)", cand_artist, re.IGNORECASE):
+                parsed = canonicalize_artist(cand_artist)
+                if parsed:
+                    if not artist:
+                        artist = parsed
+                    title = parts[0]
+    elif " / " in title:
+        parts = [p.strip() for p in title.split(" / ") if p.strip()]
+        if len(parts) == 2 and len(parts[1]) <= 45:
+            parsed = canonicalize_artist(parts[1])
+            if parsed and not artist:
+                artist = parsed
+                title = parts[0]
+
+    # 3. Check subtitle if it doesn't look like a filename or duplicate of title
+    if not artist and raw_subtitle:
+        sub = clean_display_title(raw_subtitle)
+        if (
+            sub
+            and sub.lower() != title.lower()
+            and not sub.lower().endswith(".mid")
+            and not sub.startswith("http")
+            and len(sub) <= 45
+            and not JUNK_COMMENT_PATTERNS.match(sub)
+            and "/" not in sub
+        ):
+            # Only trust subtitle as artist if it matches a known artist
+            if sub.lower() in KNOWN_ARTISTS:
+                artist = KNOWN_ARTISTS[sub.lower()][0]
+
+    # 4. Fallback to album-inferred artist
+    if not artist and album_title:
+        artist = extract_artist_from_album(album_title)
+
+    # 5. Last resort: check if a known artist name appears inside the title itself
+    if not artist:
+        low_t = title.lower()
+        for key, (canon, _) in sorted(KNOWN_ARTISTS.items(), key=lambda kv: -len(kv[0])):
+            if len(key) >= 5 and re.search(r"\b" + re.escape(key) + r"\b", low_t):
+                artist = canon
+                break
+
+    return title, artist
+
+
+def classify_genres(
+    raw_genre: str,
+    title: str,
+    artist: str,
+    album_title: str,
+    source: str,
+    your_record: bool = False,
+) -> List[str]:
+    """Return ordered list of genre IDs (always at least 1)."""
+    genres: List[str] = []
+
+    def add(gid: str) -> None:
+        if gid in GENRE_MAP and gid not in genres:
+            genres.append(gid)
+
+    # Family recordings check
+    family_blob = f"{album_title} {title}".lower()
+    if your_record or any(k in family_blob for k in ("my recording", "family recording", "home recording")):
+        add("family")
+
+    # Known artist primary genre
+    if artist:
+        low_a = artist.lower()
+        for key, (_, gid) in KNOWN_ARTISTS.items():
+            if key == low_a or key in low_a:
+                add(gid)
+                break
+
+    # Keyword scan across raw_genre + album + title + artist
+    blob = f" {raw_genre or ''} {album_title or ''} {title or ''} {artist or ''} ".lower()
+    for gid, keywords in GENRE_KEYWORDS:
+        for kw in keywords:
+            if len(kw) <= 3:
+                if re.search(r"\b" + re.escape(kw) + r"\b", blob):
+                    add(gid)
+                    break
+            elif kw in blob:
+                add(gid)
+                break
+
+    if not genres:
+        add("piano_solo")
+
+    return genres
+
+
+def normalize_search_text(text: str) -> str:
+    """Lowercase ASCII-friendly normalized search string."""
+    if not text:
+        return ""
+    s = text.lower()
+    s = re.sub(r"['’`]", "", s)
+    s = re.sub(r"[^a-z0-9\s]", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s

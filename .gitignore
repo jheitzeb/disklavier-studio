@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+data/
+logs/
+frontend/node_modules/
+Disklavier Studio.app/
+macos/build_tmp/
+*.zip
+*.dmg
+*.tsbuildinfo
