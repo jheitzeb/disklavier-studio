@@ -498,9 +498,17 @@ class DisklavierClient:
                 return False
             try:
                 self._writer.write((xml_cmd.strip() + "\n").encode("utf-8"))
-                await self._writer.drain()
+                await asyncio.wait_for(self._writer.drain(), timeout=3.0)
                 return True
             except Exception:
+                # Tear down wedged socket so _connection_loop reconnects cleanly
+                try:
+                    self._writer.close()
+                except Exception:
+                    pass
+                self._writer = None
+                self.state.connected = False
+                self.state.authenticated = False
                 return False
 
     async def _emit_state(self) -> None:
@@ -625,6 +633,7 @@ class DisklavierClient:
 
             if new_status == "play":
                 self._was_playing = True
+                self._auto_play_on_loaded = False
                 self._last_play_time_ms = self.state.time_ms
             elif new_status == "loaded" and self._auto_play_on_loaded:
                 self._auto_play_on_loaded = False

@@ -44,6 +44,8 @@ interface NowPlayingBarProps {
   queue: QueueState
   loading?: boolean
   optimisticSong?: Song | null
+  browsing?: boolean
+  onCommitBrowsing?: () => void
   onNext?: () => void
   onPrev?: () => void
   onOpenControls: () => void
@@ -61,6 +63,8 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
   queue,
   loading = false,
   optimisticSong = null,
+  browsing = false,
+  onCommitBrowsing,
   onNext,
   onPrev,
   onOpenControls,
@@ -266,10 +270,10 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
     }
   }
 
-  const isPlaying = !optimisticSong && state.playback_status === 'play'
+  const isPlaying = !browsing && state.playback_status === 'play'
   const isLoading =
+    browsing ||
     loading ||
-    Boolean(optimisticSong) ||
     state.playback_status === 'load' ||
     state.playback_status === 'loading' ||
     state.playback_status === 'loaded'
@@ -342,7 +346,11 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
 
   const togglePlayPause = async () => {
     try {
-      if (isPlaying) await api.pause()
+      if (browsing && onCommitBrowsing) {
+        onCommitBrowsing()
+        return
+      }
+      if (state.playback_status === 'play') await api.pause()
       else await api.play()
     } catch (err: any) {
       onNotify?.(err?.message || 'Could not reach piano')

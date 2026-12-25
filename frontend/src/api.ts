@@ -13,10 +13,24 @@ import type {
 } from './types'
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
-    ...init,
-  })
+  const controller = new AbortController()
+  const timeoutMs = path.includes('/upload/') || path.includes('/sync') || path.includes('/youtube/') ? 60000 : 8000
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs)
+  let res: Response
+  try {
+    res = await fetch(path, {
+      headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+      signal: init?.signal || controller.signal,
+      ...init,
+    })
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      throw new Error('Request timed out reaching Disklavier server')
+    }
+    throw err
+  } finally {
+    window.clearTimeout(timer)
+  }
   if (!res.ok) {
     let msg = `Request failed (${res.status})`
     try {

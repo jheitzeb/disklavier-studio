@@ -275,19 +275,15 @@ class QueueManager:
         await self._schedule_load(target, debounce_sec=0.0)
 
     async def _schedule_load(self, song: Dict[str, Any], debounce_sec: float = 0.0) -> bool:
-        """Coalesce rapid swipes/skips so only the final target song ever gets loaded on the Disklavier."""
+        """Coalesce rapid swipes/skips and NEVER block HTTP requests on slow piano/HTTPDB I/O.
+        Any new user choice immediately cancels any prior in-flight verification or load."""
         self._load_seq += 1
         seq = self._load_seq
         if self._pending_load_task and not self._pending_load_task.done():
             self._pending_load_task.cancel()
 
-        # 1. Immediately stop whatever is currently playing (only once on the first skip/click)
-        if self.piano.state.playback_status == "play":
-            await self.piano.stop()
-            if debounce_sec <= 0:
-                await asyncio.sleep(0.15)
-
-        # 2. Immediately broadcast loading state for the chosen track so every UI updates at 0ms
+        # 1. Immediately broadcast loading state for the chosen track so every UI updates at 0ms
+        was_playing = self.piano.state.playback_status == "play"
         self.piano.state.playback_status = "load"
         self.piano.state.time_ms = 0
         self.piano.state.source_id = song["source"]
@@ -296,30 +292,35 @@ class QueueManager:
         self.piano.state.song_id = int(song["song_id"])
         await self.piano._emit_state()
 
-        if debounce_sec > 0:
-            async def _delayed() -> None:
-                try:
+        # 2. Run stop + optional settle debounce + verify + load in a cancellable background task
+        # so the HTTP handler returns immediately and never stalls future user clicks/swipes.
+        async def _runner() -> None:
+            try:
+                if was_playing:
+                    await self.piano.stop()
+                    if debounce_sec <= 0:
+                        await asyncio.sleep(0.15)
+                if debounce_sec > 0:
                     await asyncio.sleep(debounce_sec)
-                    if seq != self._load_seq:
-                        return
-                    await self._commit_load_now(song, seq)
-                except asyncio.CancelledError:
+                if seq != self._load_seq:
                     return
+                await self._commit_load_now(song, seq)
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                return
 
-            self._pending_load_task = asyncio.create_task(_delayed())
-            return True
-
-        return await self._commit_load_now(song, seq)
+        self._pending_load_task = asyncio.create_task(_runner())
+        return True
 
     async def _commit_load_now(self, song: Dict[str, Any], seq: int) -> bool:
         if seq != self._load_seq:
             return False
 
-        # 3. Live-verify network songs against the piano's HTTPDB before sending <load_song>
-        # so multi-Mac uploads or FromToPC renumbering can never play the wrong song.
+        # 3. Fast-bounded live-verify for network songs (strict 2.5s timeout so slow HTTPDB can NEVER hang playback)
         if self._verify_song_fn and song.get("source") == "network":
             try:
-                verified = await self._verify_song_fn(song)
+                verified = await asyncio.wait_for(self._verify_song_fn(song), timeout=2.5)
                 if seq != self._load_seq:
                     return False
                 if verified:

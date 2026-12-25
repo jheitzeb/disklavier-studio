@@ -214,11 +214,14 @@ export default function App() {
   const [showCreatePlaylist, setShowCreatePlaylist] = useState(false)
   const [playPending, setPlayPending] = useState(false)
   const [optimisticSong, setOptimisticSong] = useState<Song | null>(null)
+  const [isBrowsingQueue, setIsBrowsingQueue] = useState(false)
   const playPendingTimer = useRef<number | null>(null)
   const skipIndexRef = useRef<number | null>(null)
   const skipDebounceRef = useRef<number | null>(null)
   const skipStoppedRef = useRef<boolean>(false)
   const skipBrowsingRef = useRef<boolean>(false)
+  const queueItemsRef = useRef<Song[]>([])
+  queueItemsRef.current = queue.items
   const [toast, setToast] = useState<string | null>(null)
   const [appInfo, setAppInfo] = useState<{ version: string; commit: string; update_available: boolean } | null>(null)
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null)
@@ -328,7 +331,7 @@ export default function App() {
               prev
                 ? { ...prev, update_available: Boolean(msg.data?.update_available) }
                 : {
-                    version: msg.data?.current_version || 'v1.0.9',
+                    version: msg.data?.current_version || 'v1.0.10',
                     commit: msg.data?.current_commit || '',
                     update_available: Boolean(msg.data?.update_available),
                   }
@@ -471,7 +474,7 @@ export default function App() {
     playPendingTimer.current = window.setTimeout(() => {
       setPlayPending(false)
       setOptimisticSong(null)
-    }, 8000)
+    }, 4500)
   }, [])
 
   useEffect(() => {
@@ -485,13 +488,15 @@ export default function App() {
     if (skipBrowsingRef.current) return
     if (pianoState.playback_status === 'play') {
       const liveUid = pianoState.current_song?.uid || queue.current?.uid || ''
-      if (!optimisticSong || !liveUid || liveUid === optimisticSong.uid) {
+      // Always clear loading/optimistic overlay once the piano confirms playback (match uid OR time actively advancing)
+      if (!optimisticSong || !liveUid || liveUid === optimisticSong.uid || pianoState.time_ms > 800) {
         setPlayPending(false)
         setOptimisticSong(null)
+        skipIndexRef.current = null
         if (playPendingTimer.current) window.clearTimeout(playPendingTimer.current)
       }
     }
-  }, [pianoState.playback_status, pianoState.song_id, pianoState.current_song?.uid, queue.current?.uid, optimisticSong])
+  }, [pianoState.playback_status, pianoState.song_id, pianoState.time_ms, pianoState.current_song?.uid, queue.current?.uid, optimisticSong])
 
   const cancelPendingSkipBurst = useCallback(() => {
     if (skipDebounceRef.current) {
@@ -501,6 +506,7 @@ export default function App() {
     skipIndexRef.current = null
     skipStoppedRef.current = false
     skipBrowsingRef.current = false
+    setIsBrowsingQueue(false)
   }, [])
 
   const handlePlayContext = async (
@@ -571,10 +577,14 @@ export default function App() {
     const finalIdx = skipIndexRef.current
     skipBrowsingRef.current = false
     skipStoppedRef.current = false
+    setIsBrowsingQueue(false)
     if (finalIdx === null) return
-    const finalSong = queue.items[finalIdx]
+    const items = queueItemsRef.current
+    const finalSong = items[finalIdx]
     if (!finalSong?.queue_id) {
       skipIndexRef.current = null
+      setPlayPending(false)
+      setOptimisticSong(null)
       return
     }
     triggerPlayPending(finalSong)
@@ -586,11 +596,12 @@ export default function App() {
       setOptimisticSong(null)
       notify(err?.message || 'Could not load song on piano')
     }
-  }, [queue.items, triggerPlayPending, notify])
+  }, [triggerPlayPending, notify])
 
   const stepQueueDebounced = useCallback(
     (delta: 1 | -1) => {
-      if (queue.items.length === 0) {
+      const items = queueItemsRef.current
+      if (items.length === 0) {
         triggerPlayPending(null)
         ;(delta === 1 ? api.next() : api.prev()).catch((err: any) => {
           setPlayPending(false)
@@ -613,18 +624,18 @@ export default function App() {
           : 0
 
       let targetIdx = baseIdx + delta
-      if (targetIdx >= queue.items.length) {
+      if (targetIdx >= items.length) {
         if (queue.repeat_mode === 'all') targetIdx = 0
         else {
           notify('End of queue')
           return
         }
       } else if (targetIdx < 0) {
-        if (queue.repeat_mode === 'all') targetIdx = queue.items.length - 1
+        if (queue.repeat_mode === 'all') targetIdx = items.length - 1
         else targetIdx = 0
       }
 
-      const targetSong = queue.items[targetIdx]
+      const targetSong = items[targetIdx]
       if (!targetSong) return
 
       // 1. Immediately silence the old song ONCE on the first swipe of a burst
@@ -636,6 +647,7 @@ export default function App() {
       // 2. Immediately step the UI at 60fps — keep skipIndexRef locked so fast/medium swipes NEVER snap back
       skipIndexRef.current = targetIdx
       skipBrowsingRef.current = true
+      setIsBrowsingQueue(true)
       setOptimisticSong(targetSong)
       setPlayPending(true)
       if (playPendingTimer.current) window.clearTimeout(playPendingTimer.current)
@@ -645,15 +657,15 @@ export default function App() {
           setOptimisticSong(null)
           skipIndexRef.current = null
         }
-      }, 10000)
+      }, 5000)
 
-      // 3. Wait 900ms after the user finishes swiping through songs, then send ONE single jump to the piano
+      // 3. Wait 650ms after the user finishes swiping through songs, then send ONE non-blocking jump to the piano
       if (skipDebounceRef.current) window.clearTimeout(skipDebounceRef.current)
       skipDebounceRef.current = window.setTimeout(() => {
         commitPendingSkipNow()
-      }, 900)
+      }, 650)
     },
-    [queue.items, queue.current_index, queue.repeat_mode, pianoState.playback_status, pianoState.time_ms, triggerPlayPending, commitPendingSkipNow, notify]
+    [queue.current_index, queue.repeat_mode, pianoState.playback_status, pianoState.time_ms, triggerPlayPending, commitPendingSkipNow, notify]
   )
 
   const handleNextTrack = useCallback(() => {
@@ -2376,6 +2388,8 @@ export default function App() {
         queue={queue}
         loading={playPending}
         optimisticSong={optimisticSong}
+        browsing={isBrowsingQueue}
+        onCommitBrowsing={commitPendingSkipNow}
         onNext={handleNextTrack}
         onPrev={handlePrevTrack}
         onOpenControls={() => navigate({ view: 'controls' })}
