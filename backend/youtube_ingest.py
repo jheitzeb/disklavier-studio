@@ -672,27 +672,31 @@ class YouTubeIngestManager:
             if job.get("status") == "cancelled":
                 return
 
-            # Step 1.5: Ensure deno JS runtime is installed in yt-venv so yt-dlp doesn't hit YouTube HTTP 403
-            if not is_local_file and VENV_PY.exists() and not (VENV_PY.parent / "deno").exists() and not shutil.which("deno", path=env["PATH"]):
-                try:
-                    self._log(job, "Installing Deno JS runtime for reliable YouTube downloads (one-time)...")
-                    await self._emit(job)
-                    uv_bin = shutil.which("uv", path=env["PATH"])
-                    if uv_bin:
-                        dcmd = [uv_bin, "pip", "install", "--python", str(VENV_PY), "deno"]
-                    else:
-                        dcmd = [str(VENV_PY), "-m", "pip", "install", "--quiet", "deno"]
-                    dproc = await asyncio.create_subprocess_exec(
-                        *dcmd,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.STDOUT,
-                        env=env,
-                    )
-                    await dproc.communicate()
-                    if (VENV_PY.parent / "deno").exists():
-                        self._log(job, "Installed Deno JS runtime cleanly.")
-                except Exception as deno_err:
-                    self._log(job, f"Deno auto-install note: {deno_err}")
+            # Step 1.5: Ensure deno JS runtime and up-to-date yt-dlp[default] (with yt-dlp-ejs) are installed
+            if not is_local_file and VENV_PY.exists():
+                need_deno = not (VENV_PY.parent / "deno").exists() and not shutil.which("deno", path=env["PATH"])
+                need_ejs = not (VENV_PY.parent.parent / "lib").exists() or not list(
+                    (VENV_PY.parent.parent / "lib").glob("python*/site-packages/yt_dlp_ejs")
+                )
+                if need_deno or need_ejs:
+                    try:
+                        self._log(job, "Updating yt-dlp[default] + Deno JS runtime for reliable YouTube downloads (one-time)...")
+                        await self._emit(job)
+                        uv_bin = shutil.which("uv", path=env["PATH"])
+                        if uv_bin:
+                            dcmd = [uv_bin, "pip", "install", "--python", str(VENV_PY), "--upgrade", "yt-dlp[default]", "deno"]
+                        else:
+                            dcmd = [str(VENV_PY), "-m", "pip", "install", "--quiet", "--upgrade", "yt-dlp[default]", "deno"]
+                        dproc = await asyncio.create_subprocess_exec(
+                            *dcmd,
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.STDOUT,
+                            env=env,
+                        )
+                        await dproc.communicate()
+                        self._log(job, "yt-dlp[default] + Deno JS runtime ready.")
+                    except Exception as deno_err:
+                        self._log(job, f"yt-dlp/Deno update note: {deno_err}")
 
             # Step 2: Run transcribe.py (download -> decode -> Demucs stem split -> Transkun -> Kong -> PIANO.MID)
             job["status"] = "downloading"

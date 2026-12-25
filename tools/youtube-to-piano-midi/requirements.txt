@@ -12,6 +12,6 @@ moduleconf==0.1.4
 piano-transcription-inference==0.0.6
 torchlibrosa==0.1.0
 protobuf>=4.25,<5
-yt-dlp
+yt-dlp[default]
 deno
 imageio-ffmpeg
