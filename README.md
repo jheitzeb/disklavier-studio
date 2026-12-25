@@ -29,7 +29,7 @@ A modern, Spotify-style Mac app and local Wi-Fi controller for **Yamaha Disklavi
 
 ## Install on macOS (Drag & Drop)
 
-1. Download **`Disklavier-Studio-v1.0.0.dmg`** from the [Releases](../../releases) page.
+1. Download the latest **`Disklavier-Studio-*.dmg`** from the [Releases](../../releases/latest) page.
 2. Open the `.dmg` and drag **Disklavier Studio.app** into your **Applications** folder.
 3. Open **Disklavier Studio** from Applications.
    - Because this is a community open-source build (ad-hoc signed), macOS may warn the first time: right-click **Disklavier Studio** -> **Open** (or allow it in **System Settings -> Privacy & Security**).

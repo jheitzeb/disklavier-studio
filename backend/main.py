@@ -543,6 +543,11 @@ async def get_status():
             "url": f"http://{lan_ip}:{SERVER_PORT}",
             "hostname_url": f"http://{socket.gethostname()}:{SERVER_PORT}",
         },
+        "app": {
+            "version": updater.state.get("current_version", "v1.0.1"),
+            "commit": updater.state.get("current_commit", ""),
+            "update_available": bool(updater.state.get("update_available", False)),
+        },
     }
 
 

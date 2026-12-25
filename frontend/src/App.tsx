@@ -202,6 +202,7 @@ export default function App() {
   const [playPending, setPlayPending] = useState(false)
   const playPendingTimer = useRef<number | null>(null)
   const [toast, setToast] = useState<string | null>(null)
+  const [appInfo, setAppInfo] = useState<{ version: string; commit: string; update_available: boolean } | null>(null)
   const toastTimer = useRef<number | null>(null)
   const mainRef = useRef<HTMLDivElement | null>(null)
 
@@ -253,6 +254,7 @@ export default function App() {
         setSync(d.sync)
         setStats(d.stats)
         setNetwork(d.network)
+        if (d.app) setAppInfo(d.app)
       })
       .catch(() => {})
     refreshHomeAndPlaylists()
@@ -528,9 +530,27 @@ export default function App() {
             className="flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-white/[0.04] text-left"
           >
             <img src="/icon.svg" alt="Disklavier" className="w-8 h-8 rounded-lg" />
-            <div className="min-w-0">
-              <div className="font-bold tracking-tight text-white text-sm leading-tight">
-                Disklavier Studio
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5">
+                <span className="font-bold tracking-tight text-white text-sm leading-tight truncate">
+                  Disklavier Studio
+                </span>
+                {appInfo?.version && (
+                  <span
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      navigate({ view: 'controls' })
+                    }}
+                    title={`Version ${appInfo.version}${appInfo.commit ? ` (${appInfo.commit})` : ''} - Click for Updates`}
+                    className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-semibold shrink-0 transition-colors ${
+                      appInfo.update_available
+                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/40'
+                        : 'bg-white/8 text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    {appInfo.version}
+                  </span>
+                )}
               </div>
               <div className="text-[11px] flex items-center gap-1.5 mt-0.5">
                 <span
