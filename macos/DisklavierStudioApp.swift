@@ -7,6 +7,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
     var webView: WKWebView!
     var statusItem: NSStatusItem?
     var serverProcess: Process?
+    var caffeinateProcess: Process?
+    var keepAwakeStatusMenuItem: NSMenuItem?
+    var keepAwakeAppMenuItem: NSMenuItem?
+    let keepAwakeDefaultsKey = "KeepMacAwakeOnPower"
     var appDir: URL?
     var dataDir: URL!
     var venvDir: URL!
@@ -16,10 +20,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
     var localNetProbe: NWConnection?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        UserDefaults.standard.register(defaults: [keepAwakeDefaultsKey: true])
         resolvePaths()
         setupMainMenu()
         setupStatusBar()
         setupWindow()
+        updateKeepAwakeState()
         triggerLocalNetworkPermissionProbe()
         startServerIfNeededAndLoad()
     }
@@ -36,6 +42,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
 
     func applicationWillTerminate(_ notification: Notification) {
         isQuitting = true
+        stopCaffeinate()
         stopServerProcess()
     }
 
@@ -129,6 +136,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "Open in Safari", action: #selector(openInBrowser), keyEquivalent: "b")
         appMenu.addItem(withTitle: "Reload", action: #selector(reloadWebView), keyEquivalent: "r")
+        let awakeAppItem = NSMenuItem(title: "Keep Mac Awake on Power (Phones/iPads)", action: #selector(toggleKeepAwake), keyEquivalent: "")
+        appMenu.addItem(awakeAppItem)
+        keepAwakeAppMenuItem = awakeAppItem
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "Hide Disklavier Studio", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(NSMenuItem.separator())
@@ -171,6 +181,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
         menu.addItem(withTitle: "Show Disklavier Studio", action: #selector(showMainWindow), keyEquivalent: "")
         menu.addItem(withTitle: "Open in Safari", action: #selector(openInBrowser), keyEquivalent: "")
         menu.addItem(withTitle: "Restart Piano Server", action: #selector(restartServer), keyEquivalent: "")
+        let awakeStatusItem = NSMenuItem(title: "Keep Mac Awake on Power (Phones/iPads)", action: #selector(toggleKeepAwake), keyEquivalent: "")
+        menu.addItem(awakeStatusItem)
+        keepAwakeStatusMenuItem = awakeStatusItem
         menu.addItem(withTitle: "Local Network Settings...", action: #selector(openLocalNetworkSettings), keyEquivalent: "")
         menu.addItem(NSMenuItem.separator())
         menu.addItem(withTitle: "Quit Disklavier Studio", action: #selector(quitApp), keyEquivalent: "")
@@ -416,6 +429,53 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
         serverProcess = nil
     }
 
+    private var isKeepAwakeEnabled: Bool {
+        UserDefaults.standard.bool(forKey: keepAwakeDefaultsKey)
+    }
+
+    private func startCaffeinate() {
+        if let existing = caffeinateProcess, existing.isRunning {
+            return
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
+        // -s prevents system sleep only while on AC power (display can still sleep; battery sleeps normally)
+        // -w ties caffeinate lifetime directly to this app's PID
+        proc.arguments = ["-s", "-w", "\(ProcessInfo.processInfo.processIdentifier)"]
+        proc.standardOutput = Pipe()
+        proc.standardError = Pipe()
+        do {
+            try proc.run()
+            caffeinateProcess = proc
+        } catch {
+            caffeinateProcess = nil
+        }
+    }
+
+    private func stopCaffeinate() {
+        if let p = caffeinateProcess, p.isRunning {
+            p.terminate()
+        }
+        caffeinateProcess = nil
+    }
+
+    private func updateKeepAwakeState() {
+        let enabled = isKeepAwakeEnabled
+        let state: NSControl.StateValue = enabled ? .on : .off
+        keepAwakeStatusMenuItem?.state = state
+        keepAwakeAppMenuItem?.state = state
+        if enabled {
+            startCaffeinate()
+        } else {
+            stopCaffeinate()
+        }
+    }
+
+    @objc func toggleKeepAwake() {
+        UserDefaults.standard.set(!isKeepAwakeEnabled, forKey: keepAwakeDefaultsKey)
+        updateKeepAwakeState()
+    }
+
     func webView(
         _ webView: WKWebView,
         runOpenPanelWith parameters: WKOpenPanelParameters,
@@ -483,6 +543,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
 
     @objc func quitApp() {
         isQuitting = true
+        stopCaffeinate()
         stopServerProcess()
         NSApp.terminate(nil)
     }
