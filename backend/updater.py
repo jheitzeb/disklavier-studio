@@ -12,7 +12,7 @@ import tempfile
 import time
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Awaitable, Callable, Dict, Optional
 
 from .db import LibraryDB
 
@@ -24,7 +24,7 @@ APP_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _load_build_info() -> Dict[str, str]:
-    info = {"version": "v1.0.1", "commit": "dev", "built_at": ""}
+    info = {"version": "v1.0.2", "commit": "dev", "built_at": ""}
     try:
         from . import _build_info  # type: ignore
 
@@ -71,6 +71,8 @@ def _fetch_latest_release_sync() -> Dict[str, Any]:
         data = json.loads(resp.read().decode("utf-8", errors="replace"))
 
     tag = (data.get("tag_name") or "").strip()
+    release_name = (data.get("name") or "").strip() or f"Disklavier Studio {tag}".strip()
+    release_notes = (data.get("body") or "").strip()
     html_url = (data.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases").strip()
     published_at = (data.get("published_at") or "").strip()
     dmg_url = ""
@@ -88,6 +90,8 @@ def _fetch_latest_release_sync() -> Dict[str, Any]:
 
     return {
         "tag": tag,
+        "release_name": release_name,
+        "release_notes": release_notes,
         "html_url": html_url,
         "dmg_url": dmg_url,
         "dmg_name": dmg_name,
@@ -112,13 +116,16 @@ class AppUpdater:
         self,
         db: LibraryDB,
         is_busy_fn: Callable[[], bool],
+        on_update: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
     ) -> None:
         self.db = db
         self._is_busy = is_busy_fn
+        self._on_update = on_update
         self._build = _load_build_info()
         self._is_dev_checkout = (APP_ROOT / ".git").exists()
         self._bg_task: Optional[asyncio.Task] = None
         self._applying = False
+        self._first_seen_update_tag: str = ""
         self.state: Dict[str, Any] = {
             "current_version": self._build["version"],
             "current_commit": self._build["commit"],
@@ -129,6 +136,8 @@ class AppUpdater:
             "applying": False,
             "update_available": False,
             "latest_tag": "",
+            "release_name": "",
+            "release_notes": "",
             "latest_updated_at": "",
             "dmg_url": "",
             "release_url": f"https://github.com/{GITHUB_REPO}/releases",
@@ -136,6 +145,13 @@ class AppUpdater:
             "status_message": "",
             "error": "",
         }
+
+    async def _emit(self) -> None:
+        if self._on_update:
+            try:
+                await self._on_update(self.to_dict())
+            except Exception:
+                pass
 
     def _read_auto_update_setting(self) -> bool:
         raw = self.db.get_setting("auto_update_github", "")
@@ -167,18 +183,20 @@ class AppUpdater:
                 pass
 
     async def _background_loop(self) -> None:
-        # Initial check shortly after startup so boot stays instant
-        await asyncio.sleep(45)
+        # Check promptly after startup so the user sees an in-app alert + What's New right away.
+        # On the first sighting of a new release, notify in-app so the user can review What's New & click Update;
+        # on subsequent idle checks (6h later), auto-install silently if auto_update is enabled.
+        await asyncio.sleep(12)
         while True:
             try:
                 res = await self.check_for_updates()
-                if (
-                    res.get("update_available")
-                    and self.state["auto_update"]
-                    and not self._is_dev_checkout
-                    and not self._is_busy()
-                ):
-                    await self.apply_update()
+                if res.get("update_available") and not self._is_dev_checkout:
+                    tag_key = f"{res.get('latest_tag')}:{res.get('latest_updated_at')}"
+                    if self._first_seen_update_tag == tag_key:
+                        if self.state["auto_update"] and not self._is_busy():
+                            await self.apply_update()
+                    else:
+                        self._first_seen_update_tag = tag_key
             except asyncio.CancelledError:
                 break
             except Exception:
@@ -194,6 +212,8 @@ class AppUpdater:
             loop = asyncio.get_running_loop()
             rel = await loop.run_in_executor(None, _fetch_latest_release_sync)
             self.state["latest_tag"] = rel["tag"]
+            self.state["release_name"] = rel["release_name"]
+            self.state["release_notes"] = rel["release_notes"]
             self.state["latest_updated_at"] = rel["updated_at"]
             self.state["dmg_url"] = rel["dmg_url"]
             self.state["release_url"] = rel["html_url"]
@@ -223,6 +243,7 @@ class AppUpdater:
             self.state["error"] = f"Update check failed: {exc}"
         finally:
             self.state["checking"] = False
+            await self._emit()
         return self.to_dict()
 
     async def apply_update(self) -> Dict[str, Any]:
@@ -242,6 +263,7 @@ class AppUpdater:
         self.state["applying"] = True
         self.state["error"] = ""
         self.state["status_message"] = "Downloading latest Disklavier Studio from GitHub..."
+        await self._emit()
 
         loop = asyncio.get_running_loop()
         tmp_dir = Path(tempfile.mkdtemp(prefix="disklavier-update-"))
@@ -328,6 +350,7 @@ rm -rf "{tmp_dir}"
 
             self.state["status_message"] = "Installing update and restarting Disklavier Studio..."
             self.state["update_available"] = False
+            await self._emit()
             subprocess.Popen(
                 ["/bin/bash", str(helper_sh)],
                 stdout=subprocess.DEVNULL,

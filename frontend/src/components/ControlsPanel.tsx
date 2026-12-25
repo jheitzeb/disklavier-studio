@@ -41,6 +41,8 @@ interface UpdateStatus {
   applying: boolean
   update_available: boolean
   latest_tag: string
+  release_name?: string
+  release_notes?: string
   latest_updated_at: string
   release_url: string
   last_checked_at: number
@@ -651,7 +653,7 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
                 <span className="text-amber-300">{updateInfo.error}</span>
               ) : updateInfo.update_available ? (
                 <span className="text-emerald-300 font-semibold">
-                  New update available from GitHub! All your playlists and library data are preserved.
+                  New update available ({updateInfo.latest_tag || 'latest'}) from GitHub! All your playlists and library data are preserved.
                 </span>
               ) : (
                 <span>
@@ -659,6 +661,14 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
                 </span>
               )}
             </p>
+            {updateInfo.release_notes && (
+              <div className="mt-2 rounded-xl bg-black/30 border border-white/8 px-3 py-2 text-[11px] text-zinc-300 space-y-1 max-w-2xl">
+                <div className="font-bold uppercase tracking-wider text-[10px] text-emerald-400">
+                  What&apos;s New in {updateInfo.latest_tag || updateInfo.current_version}
+                </div>
+                <div className="whitespace-pre-line leading-relaxed">{updateInfo.release_notes}</div>
+              </div>
+            )}
             {!updateInfo.is_dev_checkout && (
               <label className="inline-flex items-center gap-2 text-xs text-zinc-300 pt-1 cursor-pointer">
                 <input

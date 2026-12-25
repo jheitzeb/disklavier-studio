@@ -19,10 +19,12 @@ class QueueManager:
         db: LibraryDB,
         piano: DisklavierClient,
         on_queue_change: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
+        verify_song_fn: Optional[Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None,
     ) -> None:
         self.db = db
         self.piano = piano
         self._on_queue_change = on_queue_change
+        self._verify_song_fn = verify_song_fn
         self.context_name: str = ""
         self.context_type: str = ""  # "playlist" | "album" | "artist" | "genre" | "favorites" | "search"
         self.items: List[Dict[str, Any]] = []  # each item has queue_id + song fields
@@ -224,6 +226,23 @@ class QueueManager:
         await self._load_target(target)
 
     async def _load_target(self, song: Dict[str, Any]) -> bool:
+        # Live-verify network songs against the piano's HTTPDB before sending <load_song>
+        # so multi-Mac uploads or FromToPC renumbering can never play the wrong song.
+        if self._verify_song_fn and song.get("source") == "network":
+            try:
+                verified = await self._verify_song_fn(song)
+                if verified:
+                    song.update(
+                        {
+                            "uid": verified["uid"],
+                            "album_id": verified["album_id"],
+                            "album_uid": verified["album_uid"],
+                            "song_id": verified["song_id"],
+                            "display_order": verified["display_order"],
+                        }
+                    )
+            except Exception:
+                pass
         # Ensure piano repeat is off for multi-track queues so finish triggers cleanly
         if self.repeat_mode != "one" and self.piano.state.playfunc.get("repeat") not in ("off", None):
             await self.piano.set_repeat("off")

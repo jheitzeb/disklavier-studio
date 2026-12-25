@@ -139,6 +139,8 @@ export const ProcessingQueueView: React.FC<ProcessingQueueViewProps> = ({
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [indexing, setIndexing] = useState(false)
   const [syncingJobId, setSyncingJobId] = useState<string | null>(null)
+  const [confirmAbortJob, setConfirmAbortJob] = useState<{ job: YouTubeJob; isActive: boolean } | null>(null)
+  const [aborting, setAborting] = useState(false)
   const [nowSec, setNowSec] = useState(() => Date.now() / 1000)
 
   const available = Boolean(installState?.available)
@@ -271,7 +273,7 @@ export const ProcessingQueueView: React.FC<ProcessingQueueViewProps> = ({
 
   const handleCancelOrDelete = async (jobId: string) => {
     try {
-      const res = await fetch(`/api/youtube/jobs/${jobId}`, { method: 'DELETE' })
+      const res = await fetch(`/api/youtube/jobs/${jobId}?remove=true`, { method: 'DELETE' })
       const data = await res.json()
       if (res.ok && data.jobs) {
         onJobsChanged(data.jobs)
@@ -279,6 +281,37 @@ export const ProcessingQueueView: React.FC<ProcessingQueueViewProps> = ({
     } catch {
       // ignore
     }
+  }
+
+  const handleConfirmedAbort = async () => {
+    if (!confirmAbortJob) return
+    setAborting(true)
+    try {
+      const res = await fetch(`/api/youtube/jobs/${confirmAbortJob.job.id}?remove=true`, { method: 'DELETE' })
+      const data = await res.json()
+      if (res.ok && data.jobs) {
+        onJobsChanged(data.jobs)
+        onNotify(
+          confirmAbortJob.isActive
+            ? `Aborted "${confirmAbortJob.job.title || 'video'}" and cleaned up temp files`
+            : `Removed "${confirmAbortJob.job.title || 'video'}" from queue`
+        )
+      }
+      setConfirmAbortJob(null)
+    } catch {
+      onNotify('Could not abort job')
+    } finally {
+      setAborting(false)
+    }
+  }
+
+  const formatVideoLength = (sec?: number) => {
+    if (!sec || sec <= 0) return ''
+    const h = Math.floor(sec / 3600)
+    const m = Math.floor((sec % 3600) / 60)
+    const s = Math.floor(sec % 60)
+    if (h > 0) return `${h}h ${m}m`
+    return `${m}m ${s.toString().padStart(2, '0')}s`
   }
 
   const handleClearHistory = async () => {
@@ -588,6 +621,11 @@ export const ProcessingQueueView: React.FC<ProcessingQueueViewProps> = ({
                     <div className="text-xs text-emerald-300 font-medium mt-0.5 break-words">{job.message}</div>
                     <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-400 mt-1">
                       {job.artist && <span>{job.artist}</span>}
+                      {job.duration_sec ? (
+                        <span className={job.duration_sec > 1500 ? 'text-amber-300 font-semibold' : ''}>
+                          Length {formatVideoLength(job.duration_sec)}
+                        </span>
+                      ) : null}
                       {job.started_at ? (
                         <span className="inline-flex items-center gap-1 tabular-nums">
                           <Clock size={11} /> Elapsed {formatElapsed(job.started_at, 0, nowSec)}
@@ -599,13 +637,22 @@ export const ProcessingQueueView: React.FC<ProcessingQueueViewProps> = ({
 
                   <button
                     type="button"
-                    onClick={() => handleCancelOrDelete(job.id)}
-                    title="Cancel job"
-                    className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-400 hover:bg-white/8 shrink-0"
+                    onClick={() => setConfirmAbortJob({ job, isActive: true })}
+                    title="Abort and delete this job"
+                    className="px-2.5 py-1.5 rounded-full bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-300 text-xs font-semibold flex items-center gap-1 shrink-0"
                   >
-                    <X size={16} />
+                    <X size={13} />
+                    <span>Abort</span>
                   </button>
                 </div>
+
+                {job.duration_sec && job.duration_sec > 1500 ? (
+                  <div className="rounded-xl bg-amber-500/12 border border-amber-500/30 px-3 py-2 text-xs text-amber-200 flex items-center justify-between gap-2">
+                    <span>
+                      Long video ({formatVideoLength(job.duration_sec)}) - transcribing very long videos can take a long time. Tap Abort if you added this by mistake.
+                    </span>
+                  </div>
+                ) : null}
 
                 {/* Progress bar */}
                 <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
@@ -699,11 +746,12 @@ export const ProcessingQueueView: React.FC<ProcessingQueueViewProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => handleCancelOrDelete(job.id)}
+                  onClick={() => setConfirmAbortJob({ job, isActive: false })}
                   title="Remove from queue"
-                  className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-400 hover:bg-white/8 shrink-0"
+                  className="px-2.5 py-1 rounded-full bg-white/8 hover:bg-rose-500/20 text-zinc-300 hover:text-rose-300 text-[11px] font-semibold flex items-center gap-1 shrink-0"
                 >
-                  <X size={15} />
+                  <Trash2 size={12} />
+                  <span>Remove</span>
                 </button>
               </div>
             ))}
@@ -873,6 +921,70 @@ export const ProcessingQueueView: React.FC<ProcessingQueueViewProps> = ({
           </div>
         )}
       </section>
+
+      {/* Abort / Remove Confirmation Modal */}
+      {confirmAbortJob && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={aborting ? undefined : () => setConfirmAbortJob(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl bg-[#18181c] border border-white/12 shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-white/8 flex items-start gap-3">
+              <div className="w-9 h-9 rounded-xl bg-rose-500/15 border border-rose-500/35 flex items-center justify-center shrink-0">
+                <AlertCircle size={18} className="text-rose-400" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-base font-bold text-white">
+                  {confirmAbortJob.isActive ? 'Abort Processing?' : 'Remove From Queue?'}
+                </h3>
+                <p className="text-xs text-zinc-400 mt-0.5 truncate">
+                  {confirmAbortJob.job.title || confirmAbortJob.job.url}
+                </p>
+              </div>
+            </div>
+
+            <div className="p-5 text-xs text-zinc-300 leading-relaxed space-y-2">
+              {confirmAbortJob.isActive ? (
+                <>
+                  <p>
+                    This will <strong className="text-white">immediately stop</strong> the download/transcription, delete all temporary audio files from this Mac, and remove this song from the queue.
+                  </p>
+                  <p className="text-zinc-400">
+                    Nothing will be uploaded to your piano, and the next song waiting in the queue (if any) will start automatically.
+                  </p>
+                </>
+              ) : (
+                <p>
+                  This will remove this video from the waiting queue so it will not be downloaded or sent to your piano.
+                </p>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-white/8 bg-black/20 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={aborting}
+                onClick={() => setConfirmAbortJob(null)}
+                className="px-4 py-2 rounded-full bg-white/8 hover:bg-white/14 text-xs font-semibold text-zinc-200"
+              >
+                {confirmAbortJob.isActive ? 'Keep Running' : 'Cancel'}
+              </button>
+              <button
+                type="button"
+                disabled={aborting}
+                onClick={handleConfirmedAbort}
+                className="px-4 py-2 rounded-full bg-rose-500 hover:bg-rose-400 disabled:opacity-50 text-white font-bold text-xs inline-flex items-center gap-1.5"
+              >
+                {aborting ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />}
+                <span>{confirmAbortJob.isActive ? 'Abort & Delete' : 'Remove'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import time
 import uuid
@@ -372,6 +373,7 @@ class YouTubeIngestManager:
         self._worker_task: Optional[asyncio.Task] = None
         self._active_job_id: Optional[str] = None
         self._active_proc: Optional[asyncio.subprocess.Process] = None
+        self._cancelled_ids: set[str] = set()
         WORK_ROOT.mkdir(parents=True, exist_ok=True)
         self._load_saved_jobs()
 
@@ -559,38 +561,101 @@ class YouTubeIngestManager:
             self._wake_event.set()
         return self._serialize_job(job)
 
-    async def cancel_or_delete_job(self, jid: str) -> bool:
+    @staticmethod
+    def _cleanup_job_files(jid: str) -> None:
+        """Delete temporary downloaded audio, Demucs stems, and work files for a job."""
+        if not jid or not WORK_ROOT.exists():
+            return
+        for d in WORK_ROOT.glob(f"{jid}_*"):
+            try:
+                if d.is_dir():
+                    shutil.rmtree(d, ignore_errors=True)
+                else:
+                    d.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
+        """Terminate an active subprocess and its entire process group (yt-dlp, ffmpeg, demucs, torch)."""
+        pid = proc.pid
+        if not pid:
+            return
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except Exception:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+        async def _force_kill_if_alive() -> None:
+            await asyncio.sleep(1.5)
+            if proc.returncode is None:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+        try:
+            asyncio.create_task(_force_kill_if_alive())
+        except Exception:
+            pass
+
+    async def cancel_or_delete_job(self, jid: str, remove_from_history: bool = True) -> bool:
         job = self.jobs.get(jid)
         if not job:
             return False
+
+        # Case 1: Waiting in queue
         if jid in self._queue:
             self._queue.remove(jid)
-            job["status"] = "cancelled"
-            job["stage"] = "cancelled"
-            job["message"] = "Cancelled while waiting in queue"
-            job["finished_at"] = time.time()
-            self._log(job, "Cancelled by user.")
-            await self._emit(job)
-            # Re-broadcast queue positions for remaining queued items
+            self._cancelled_ids.add(jid)
+            self._cleanup_job_files(jid)
+            if remove_from_history:
+                self.jobs.pop(jid, None)
+                if jid in self._order:
+                    self._order.remove(jid)
+                self._save_jobs()
+            else:
+                job["status"] = "cancelled"
+                job["stage"] = "cancelled"
+                job["message"] = "Cancelled while waiting in queue"
+                job["finished_at"] = time.time()
+                self._log(job, "Cancelled by user.")
+                await self._emit(job)
             for qid in list(self._queue):
                 if qid in self.jobs:
                     await self._emit(self.jobs[qid])
             return True
-        if self._active_job_id == jid and self._active_proc is not None:
+
+        # Case 2: Currently running (even during metadata fetch before subprocess spawns)
+        if self._active_job_id == jid or job.get("status") in ACTIVE_STATUSES:
+            self._cancelled_ids.add(jid)
             job["status"] = "cancelled"
             job["stage"] = "cancelled"
-            job["message"] = "Cancelling..."
-            self._log(job, "Cancellation requested by user.")
-            try:
-                self._active_proc.terminate()
-            except Exception:
-                pass
-            await self._emit(job)
+            job["message"] = "Aborting and cleaning up temporary files..."
+            self._log(job, "Abort requested by user.")
+            if self._active_proc is not None:
+                self._kill_process_tree(self._active_proc)
+            if remove_from_history:
+                self.jobs.pop(jid, None)
+                if jid in self._order:
+                    self._order.remove(jid)
+                self._save_jobs()
+            else:
+                await self._emit(job)
+            self._cleanup_job_files(jid)
             return True
-        # Already finished / failed / cancelled -> delete from history
+
+        # Case 3: Already finished / failed / cancelled -> delete from history & clean temp files
         self.jobs.pop(jid, None)
         if jid in self._order:
             self._order.remove(jid)
+        self._cleanup_job_files(jid)
         self._save_jobs()
         return True
 
@@ -669,7 +734,8 @@ class YouTubeIngestManager:
                 except Exception as meta_err:
                     self._log(job, f"Metadata preview note: {meta_err}")
 
-            if job.get("status") == "cancelled":
+            if job.get("status") == "cancelled" or jid in self._cancelled_ids:
+                self._cleanup_job_files(jid)
                 return
 
             # Step 1.5: Ensure deno JS runtime and up-to-date yt-dlp[default] (with yt-dlp-ejs) are installed in VENV_PY
@@ -724,6 +790,7 @@ class YouTubeIngestManager:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 env=env,
+                start_new_session=True,
             )
             self._active_proc = proc
             assert proc.stdout is not None
@@ -778,10 +845,12 @@ class YouTubeIngestManager:
 
             rc = await proc.wait()
             self._active_proc = None
-            if job.get("status") == "cancelled":
-                job["message"] = "Cancelled"
-                job["finished_at"] = time.time()
-                await self._emit(job)
+            if job.get("status") == "cancelled" or jid in self._cancelled_ids:
+                self._cleanup_job_files(jid)
+                if jid in self.jobs:
+                    job["message"] = "Aborted and cleaned up"
+                    job["finished_at"] = time.time()
+                    await self._emit(job)
                 return
 
             piano_mid = attempt_dir / "PIANO.MID"
@@ -823,6 +892,7 @@ class YouTubeIngestManager:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 env=env,
+                start_new_session=True,
             )
             self._active_proc = pkg_proc
             pkg_out, _ = await pkg_proc.communicate()
@@ -889,9 +959,11 @@ class YouTubeIngestManager:
             self._log(job, job["message"])
             await self._emit(job)
         except Exception as exc:
-            if job.get("status") == "cancelled":
-                job["finished_at"] = time.time()
-                await self._emit(job)
+            if job.get("status") == "cancelled" or jid in self._cancelled_ids:
+                self._cleanup_job_files(jid)
+                if jid in self.jobs:
+                    job["finished_at"] = time.time()
+                    await self._emit(job)
                 return
             job["status"] = "failed"
             job["stage"] = "failed"

@@ -264,6 +264,8 @@ class DisklavierClient:
         on_state_change: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
         on_track_finished: Optional[Callable[[], Awaitable[None]]] = None,
         on_host_discovered: Optional[Callable[[str, str, str], Awaitable[None]]] = None,
+        on_authenticated: Optional[Callable[[], Awaitable[None]]] = None,
+        on_network_db_changed: Optional[Callable[[], Awaitable[None]]] = None,
     ) -> None:
         self.host = host
         self.password = password
@@ -271,6 +273,8 @@ class DisklavierClient:
         self._on_state_change = on_state_change
         self._on_track_finished = on_track_finished
         self._on_host_discovered = on_host_discovered
+        self._on_authenticated = on_authenticated
+        self._on_network_db_changed = on_network_db_changed
         self._reader: Optional[asyncio.StreamReader] = None
         self._writer: Optional[asyncio.StreamWriter] = None
         self._write_lock: Optional[asyncio.Lock] = None
@@ -535,6 +539,8 @@ class DisklavierClient:
             elif result == "pass":
                 self.state.authenticated = True
                 await self._emit_state()
+                if self._on_authenticated:
+                    asyncio.create_task(self._on_authenticated())
             return
 
         if tag == "rcs_status":
@@ -649,8 +655,11 @@ class DisklavierClient:
 
         if tag == "remake_db":
             st = (attrs.get("status") or "").lower()
-            if st not in ("yet", "doing", "busy", "start", "running") and self._fileman_event is not None:
-                self._fileman_event.set()
+            if st not in ("yet", "doing", "busy", "start", "running"):
+                if self._fileman_event is not None:
+                    self._fileman_event.set()
+                if self._on_network_db_changed:
+                    asyncio.create_task(self._on_network_db_changed())
             return
 
     async def _trigger_track_finished(self) -> None:

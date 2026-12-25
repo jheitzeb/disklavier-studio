@@ -27,7 +27,7 @@ from .curated import (
     upload_curated_to_piano,
 )
 from .db import DATA_DIR, LibraryDB
-from .httpdb import LibrarySyncManager, fetch_albums_for_source
+from .httpdb import LibrarySyncManager, fetch_albums_for_source, fetch_songs_for_album
 from .metadata import GENRE_DEFINITIONS, normalize_search_text
 from .protocol import DisklavierClient, _get_local_ipv4, discover_disklavier_upnp
 from .queue_manager import QueueManager
@@ -177,6 +177,10 @@ async def _on_youtube_install_update(state: Dict[str, Any]) -> None:
     await hub.broadcast("youtube_install", state)
 
 
+async def _on_update_change(state: Dict[str, Any]) -> None:
+    await hub.broadcast("update", state)
+
+
 def _enrich_youtube_song_in_db(song_uid: str, job: Optional[Dict[str, Any]]) -> None:
     """Apply clean YouTube title, artist/composer, duration, thumbnail, and search tokens onto the synced song row."""
     if not song_uid or not job:
@@ -308,6 +312,88 @@ async def _sync_network_source_now(target_folder: str = "", target_filename: str
     return found_song
 
 
+_network_sync_lock: Optional[asyncio.Lock] = None
+_last_network_sync_at: float = 0.0
+
+
+async def _refresh_network_catalog_from_piano(reason: str = "background", min_interval: float = 2.0) -> None:
+    """Fast HTTPDB-only refresh of `network` albums so multi-Mac uploads or wake-from-sleep never have stale song indices."""
+    global _network_sync_lock, _last_network_sync_at
+    if not piano.host:
+        return
+    if _network_sync_lock is None:
+        _network_sync_lock = asyncio.Lock()
+    if min_interval > 0 and (time.time() - _last_network_sync_at) < min_interval:
+        return
+    async with _network_sync_lock:
+        if min_interval > 0 and (time.time() - _last_network_sync_at) < min_interval:
+            return
+        loop = asyncio.get_running_loop()
+        try:
+            net_albums = await loop.run_in_executor(None, fetch_albums_for_source, piano.host, "network")
+            if not net_albums:
+                return
+            db.upsert_albums("network", net_albums, allow_delete=False)
+            for alb in net_albums:
+                await sync_mgr.sync_single_album(piano.host, "network", int(alb["album_id"]))
+            _last_network_sync_at = time.time()
+            await loop.run_in_executor(None, enrich_network_songs_from_curated, db)
+            # Re-link all completed YouTube jobs in case another Mac shifted song_ids
+            for j in list(yt_mgr.jobs.values()):
+                if j.get("status") == "done" and j.get("midi_filename"):
+                    found = await _lookup_network_song_by_filename(j["midi_filename"])
+                    if found and found["uid"] != j.get("song_uid"):
+                        j["song_uid"] = found["uid"]
+                        j["needs_index"] = False
+                        await loop.run_in_executor(None, _enrich_youtube_song_in_db, found["uid"], j)
+            yt_mgr._save_jobs()
+            await loop.run_in_executor(None, search_index.refresh)
+            await hub.broadcast("library_updated", db.get_stats())
+            await hub.broadcast("state", _enrich_piano_state(piano.state.to_dict()))
+        except Exception:
+            pass
+
+
+async def _verify_network_song_before_play(song: Dict[str, Any]) -> Dict[str, Any]:
+    """Before playing any `network` song, live-check its filename on the piano HTTPDB (~40ms).
+    If another Mac added/removed files on FromToPC and shifted indices, re-sync immediately and play the exact right song!"""
+    if not piano.host or song.get("source") != "network":
+        return song
+    expected_fn = (song.get("filename") or "").strip().lower()
+    if not expected_fn:
+        return song
+    loop = asyncio.get_running_loop()
+    try:
+        alb_id = int(song.get("album_id") or 0)
+        order = int(song.get("display_order") or 0)
+        if alb_id > 0 and order > 0:
+            live_songs = await loop.run_in_executor(
+                None, fetch_songs_for_album, piano.host, "network", alb_id, song.get("album_title", "")
+            )
+            match_at_slot = next((s for s in live_songs if int(s.get("display_order") or 0) == order), None)
+            if match_at_slot and (match_at_slot.get("filename") or "").strip().lower() == expected_fn:
+                return song
+        # Drift detected! Re-sync network catalog right now and resolve true current slot by filename
+        await _refresh_network_catalog_from_piano("pre_play_drift", min_interval=0.0)
+        resolved = await _lookup_network_song_by_filename(expected_fn)
+        if resolved:
+            return resolved
+    except Exception:
+        pass
+    return song
+
+
+async def _on_piano_authenticated() -> None:
+    await asyncio.sleep(0.8)
+    await _refresh_network_catalog_from_piano("authenticated", min_interval=5.0)
+
+
+async def _on_piano_network_db_changed() -> None:
+    # Piano broadcast <remake_db> (possibly triggered by another Mac on the house Wi-Fi!)
+    await asyncio.sleep(2.2)
+    await _refresh_network_catalog_from_piano("remake_db_broadcast", min_interval=2.0)
+
+
 async def _on_host_discovered(ip: str, friendly_name: str, model_name: str) -> None:
     db.set_setting("piano_ip", ip)
     stats = db.get_stats()
@@ -319,8 +405,15 @@ piano = DisklavierClient(
     host=initial_ip,
     on_state_change=_on_state_change,
     on_host_discovered=_on_host_discovered,
+    on_authenticated=_on_piano_authenticated,
+    on_network_db_changed=_on_piano_network_db_changed,
 )
-queue_mgr = QueueManager(db=db, piano=piano, on_queue_change=_on_queue_change)
+queue_mgr = QueueManager(
+    db=db,
+    piano=piano,
+    on_queue_change=_on_queue_change,
+    verify_song_fn=_verify_network_song_before_play,
+)
 piano._on_track_finished = queue_mgr.on_piano_track_finished
 sync_mgr = LibrarySyncManager(db=db, on_progress=_on_sync_progress, on_complete=_on_sync_complete)
 yt_installer = ToolkitInstaller(on_update=_on_youtube_install_update)
@@ -332,6 +425,7 @@ yt_mgr = YouTubeIngestManager(
 updater = AppUpdater(
     db=db,
     is_busy_fn=lambda: piano.state.playback_status == "play" or yt_mgr.active_count() > 0 or sync_mgr.is_running(),
+    on_update=_on_update_change,
 )
 
 
@@ -491,6 +585,7 @@ async def websocket_endpoint(ws: WebSocket):
                         "stats": db.get_stats(),
                         "youtube_jobs": yt_mgr.list_jobs(),
                         "youtube_install": yt_installer.to_dict(),
+                        "update": updater.to_dict(),
                     },
                 }
             )
@@ -544,10 +639,11 @@ async def get_status():
             "hostname_url": f"http://{socket.gethostname()}:{SERVER_PORT}",
         },
         "app": {
-            "version": updater.state.get("current_version", "v1.0.1"),
+            "version": updater.state.get("current_version", "v1.0.2"),
             "commit": updater.state.get("current_commit", ""),
             "update_available": bool(updater.state.get("update_available", False)),
         },
+        "update": updater.to_dict(),
     }
 
 
@@ -1035,15 +1131,15 @@ async def youtube_status():
     jobs = yt_mgr.list_jobs()
     loop = asyncio.get_running_loop()
     backfilled = False
-    # Backfill song_uid, duration_ms, and 'Added from YouTube' playlist for completed jobs
+    # Backfill and verify song_uid (healing any multi-Mac renumbering drift), duration_ms, and 'Added from YouTube' playlist
     for j in jobs:
         if j.get("status") != "done":
             continue
         uid = j.get("song_uid") or ""
-        if not uid and j.get("midi_filename"):
-            song = await _lookup_network_song_by_filename(j["midi_filename"])
-            if song:
-                uid = song["uid"]
+        if j.get("midi_filename"):
+            live_song = await _lookup_network_song_by_filename(j["midi_filename"])
+            if live_song and live_song["uid"] != uid:
+                uid = live_song["uid"]
                 j["song_uid"] = uid
                 j["needs_index"] = False
                 if "finish indexing" in (j.get("message") or "").lower() or "piano was playing" in (j.get("message") or "").lower() or "will index automatically" in (j.get("message") or "").lower():
@@ -1056,7 +1152,7 @@ async def youtube_status():
                 await loop.run_in_executor(None, _enrich_youtube_song_in_db, uid, j)
                 await loop.run_in_executor(None, _add_song_to_youtube_playlists, uid, j.get("playlist_id"))
                 backfilled = True
-        elif uid:
+        if uid:
             if j.get("needs_index") or "finish indexing" in (j.get("message") or "").lower() or "piano was playing" in (j.get("message") or "").lower():
                 j["needs_index"] = False
                 j["message"] = f"Ready to play on your Disklavier! ({j.get('midi_filename') or ''})"
@@ -1178,11 +1274,13 @@ async def youtube_retry_job(job_id: str):
 
 
 @app.delete("/api/youtube/jobs/{job_id}")
-async def youtube_delete_or_cancel_job(job_id: str):
-    ok = await yt_mgr.cancel_or_delete_job(job_id)
+async def youtube_delete_or_cancel_job(job_id: str, remove: bool = True):
+    ok = await yt_mgr.cancel_or_delete_job(job_id, remove_from_history=remove)
     if not ok:
         raise HTTPException(404, "Job not found")
-    return {"ok": True, "jobs": yt_mgr.list_jobs()}
+    jobs = yt_mgr.list_jobs()
+    await hub.broadcast("youtube_jobs_sync", jobs)
+    return {"ok": True, "jobs": jobs}
 
 
 @app.post("/api/youtube/jobs/clear-history")

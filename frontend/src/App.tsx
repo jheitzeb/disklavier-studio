@@ -21,6 +21,8 @@ import {
   WifiOff,
   RefreshCw,
   Activity,
+  Sparkles,
+  Download,
 } from 'lucide-react'
 import type {
   Album,
@@ -43,6 +45,7 @@ import { NowPlayingBar } from './components/NowPlayingBar'
 import { AddToPlaylistModal } from './components/AddToPlaylistModal'
 import { ControlsPanel } from './components/ControlsPanel'
 import { PlaylistDetailView } from './components/PlaylistDetailView'
+import { UpdateModal, type UpdateInfo } from './components/UpdateModal'
 import { AddMusicView } from './components/AddMusicView'
 import { ProcessingQueueView, type ToolkitInstallState, type YouTubeJob } from './components/ProcessingQueueView'
 
@@ -203,6 +206,9 @@ export default function App() {
   const playPendingTimer = useRef<number | null>(null)
   const [toast, setToast] = useState<string | null>(null)
   const [appInfo, setAppInfo] = useState<{ version: string; commit: string; update_available: boolean } | null>(null)
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null)
+  const [showUpdateModal, setShowUpdateModal] = useState(false)
+  const [updateDismissed, setUpdateDismissed] = useState(false)
   const toastTimer = useRef<number | null>(null)
   const mainRef = useRef<HTMLDivElement | null>(null)
 
@@ -255,6 +261,7 @@ export default function App() {
         setStats(d.stats)
         setNetwork(d.network)
         if (d.app) setAppInfo(d.app)
+        if (d.update) setUpdateInfo(d.update)
       })
       .catch(() => {})
     refreshHomeAndPlaylists()
@@ -283,6 +290,7 @@ export default function App() {
             setStats(msg.data.stats)
             if (msg.data.youtube_jobs) setYtJobs(msg.data.youtube_jobs)
             if (msg.data.youtube_install) setYtInstallState(msg.data.youtube_install)
+            if (msg.data.update) setUpdateInfo(msg.data.update)
           } else if (msg.type === 'state') {
             setPianoState(msg.data)
           } else if (msg.type === 'queue') {
@@ -292,6 +300,19 @@ export default function App() {
           } else if (msg.type === 'library_updated') {
             setStats(msg.data)
             refreshHomeAndPlaylists()
+          } else if (msg.type === 'youtube_jobs_sync') {
+            if (Array.isArray(msg.data)) setYtJobs(msg.data)
+          } else if (msg.type === 'update') {
+            setUpdateInfo(msg.data)
+            setAppInfo((prev) =>
+              prev
+                ? { ...prev, update_available: Boolean(msg.data?.update_available) }
+                : {
+                    version: msg.data?.current_version || 'v1.0.2',
+                    commit: msg.data?.current_commit || '',
+                    update_available: Boolean(msg.data?.update_available),
+                  }
+            )
           } else if (msg.type === 'youtube_job') {
             setYtJobs((prev) => {
               const exists = prev.some((j) => j.id === msg.data.id)
@@ -539,12 +560,16 @@ export default function App() {
                   <span
                     onClick={(e) => {
                       e.stopPropagation()
-                      navigate({ view: 'controls' })
+                      if (updateInfo?.update_available) {
+                        setShowUpdateModal(true)
+                      } else {
+                        navigate({ view: 'controls' })
+                      }
                     }}
                     title={`Version ${appInfo.version}${appInfo.commit ? ` (${appInfo.commit})` : ''} - Click for Updates`}
                     className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-semibold shrink-0 transition-colors ${
-                      appInfo.update_available
-                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/40'
+                      appInfo.update_available || updateInfo?.update_available
+                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/40 animate-pulse'
                         : 'bg-white/8 text-zinc-400 hover:text-zinc-200'
                     }`}
                   >
@@ -705,6 +730,48 @@ export default function App() {
           </header>
 
           <div className="px-3 sm:px-6 pt-3 sm:pt-4 max-w-[1320px] mx-auto">
+            {updateInfo?.update_available && !updateDismissed && !updateInfo.is_dev_checkout && (
+              <div className="mb-3 rounded-xl bg-gradient-to-r from-emerald-500/18 via-teal-500/14 to-emerald-500/10 border border-emerald-400/35 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-lg shadow-emerald-500/5">
+                <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+                  <Sparkles size={16} className="text-emerald-400 shrink-0 mt-0.5 sm:mt-0" />
+                  <div className="min-w-0 text-xs">
+                    <span className="font-bold text-white">
+                      Update Available: {updateInfo.release_name || `Disklavier Studio ${updateInfo.latest_tag}`}
+                    </span>
+                    {updateInfo.release_notes && (
+                      <span className="text-emerald-100/80 ml-1.5 hidden sm:inline">
+                        - {updateInfo.release_notes.split('\n').find((l) => l.trim() && !l.trim().startsWith('#'))?.replace(/^[-*•]\s+/, '').slice(0, 95)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0 pl-6 sm:pl-0">
+                  <button
+                    type="button"
+                    onClick={() => setShowUpdateModal(true)}
+                    className="px-3 py-1.5 rounded-full bg-white/12 hover:bg-white/18 text-white font-semibold text-xs"
+                  >
+                    What&apos;s New
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowUpdateModal(true)}
+                    className="px-3.5 py-1.5 rounded-full bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-xs inline-flex items-center gap-1"
+                  >
+                    <Download size={12} /> Update
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setUpdateDismissed(true)}
+                    title="Dismiss for now"
+                    className="p-1 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10"
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+              </div>
+            )}
+
             {sync.running && (
               <div className="mb-3 rounded-xl bg-emerald-500/12 border border-emerald-500/25 px-3 py-2 flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2 min-w-0 text-xs text-emerald-300 font-medium">
@@ -2065,6 +2132,15 @@ export default function App() {
             notify(song ? `Created "${pl.name}" & added song` : `Created "${pl.name}"`)
             if (!song) navigate({ view: 'playlist', playlistId: pl.id })
           }}
+        />
+      )}
+
+      {showUpdateModal && updateInfo && (
+        <UpdateModal
+          info={updateInfo}
+          onClose={() => setShowUpdateModal(false)}
+          onUpdateChanged={(next) => setUpdateInfo(next)}
+          onNotify={notify}
         />
       )}
 

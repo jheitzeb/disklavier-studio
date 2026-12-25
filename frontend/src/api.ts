@@ -39,6 +39,7 @@ export const api = {
       stats: LibraryStats
       network: NetworkInfo
       app?: { version: string; commit: string; update_available: boolean }
+      update?: any
     }>('/api/status'),
 
   discoverPiano: () =>
