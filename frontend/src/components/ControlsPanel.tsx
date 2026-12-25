@@ -16,9 +16,37 @@ import {
   Check,
   Copy,
   AlertTriangle,
+  Download,
+  Minus,
+  Plus,
 } from 'lucide-react'
 import type { LibraryStats, NetworkInfo, PianoState, SyncStatus } from '../types'
 import { api } from '../api'
+
+const ACOUSTIC_GAMMA = 1.75
+function acousticSliderToHw(pct: number): number {
+  return Math.round(127 * Math.pow(Math.max(0, Math.min(100, pct)) / 100, ACOUSTIC_GAMMA))
+}
+function hwToAcousticSlider(hw: number): number {
+  return Math.round(100 * Math.pow(Math.max(0, Math.min(127, hw)) / 127, 1 / ACOUSTIC_GAMMA))
+}
+
+interface UpdateStatus {
+  current_version: string
+  current_commit: string
+  built_at: string
+  is_dev_checkout: boolean
+  auto_update: boolean
+  checking: boolean
+  applying: boolean
+  update_available: boolean
+  latest_tag: string
+  latest_updated_at: string
+  release_url: string
+  last_checked_at: number
+  status_message: string
+  error: string
+}
 
 interface ControlsPanelProps {
   state: PianoState
@@ -41,7 +69,91 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
   const [discoverError, setDiscoverError] = useState('')
   const [qrDataUrl, setQrDataUrl] = useState('')
   const [copied, setCopied] = useState(false)
+  const [localVols, setLocalVols] = useState<PianoState['volumes']>(state.volumes)
+  const [updateInfo, setUpdateInfo] = useState<UpdateStatus | null>(null)
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
+  const [applyingUpdate, setApplyingUpdate] = useState(false)
   const timers = useRef<Record<string, number>>({})
+  const volGuards = useRef<Record<string, number>>({})
+
+  useEffect(() => {
+    const now = Date.now()
+    setLocalVols((prev) => {
+      const next = { ...prev }
+      ;(Object.keys(state.volumes) as (keyof PianoState['volumes'])[]).forEach((k) => {
+        if (now > (volGuards.current[k] || 0)) {
+          next[k] = state.volumes[k]
+        }
+      })
+      return next
+    })
+  }, [state.volumes])
+
+  useEffect(() => {
+    fetch('/api/update/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d) setUpdateInfo(d)
+      })
+      .catch(() => {})
+  }, [])
+
+  const setVolumeSmooth = (key: keyof PianoState['volumes'], hwVal: number) => {
+    const clamped = Math.max(0, Math.min(127, Math.round(hwVal)))
+    volGuards.current[key] = Date.now() + 900
+    setLocalVols((prev) => ({ ...prev, [key]: clamped }))
+    debounced(`vol_${key}`, () => api.setVolume(key, clamped), 60)
+  }
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true)
+    try {
+      const r = await fetch('/api/update/check', { method: 'POST' })
+      const d = await r.json()
+      setUpdateInfo(d)
+      if (d.error) onNotify(d.error)
+      else if (d.update_available) onNotify(`Update available (${d.latest_tag || 'latest'}) from GitHub!`)
+      else onNotify('Disklavier Studio is up to date.')
+    } catch {
+      onNotify('Could not check GitHub for updates.')
+    } finally {
+      setCheckingUpdate(false)
+    }
+  }
+
+  const handleApplyUpdate = async () => {
+    setApplyingUpdate(true)
+    try {
+      const r = await fetch('/api/update/apply', { method: 'POST' })
+      const d = await r.json()
+      setUpdateInfo(d)
+      if (d.error) {
+        onNotify(d.error)
+        setApplyingUpdate(false)
+      } else {
+        onNotify('Downloading update from GitHub and restarting Disklavier Studio...')
+      }
+    } catch {
+      onNotify('Update request failed.')
+      setApplyingUpdate(false)
+    }
+  }
+
+  const handleToggleAutoUpdate = async (enabled: boolean) => {
+    try {
+      const r = await fetch('/api/update/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ auto_update: enabled }),
+      })
+      if (r.ok) {
+        const d = await r.json()
+        setUpdateInfo(d)
+      }
+    } catch {
+      // ignore
+    }
+  }
 
   useEffect(() => {
     if (state.ip) setIpInput(state.ip)
@@ -307,14 +419,45 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
       </div>
 
       {/* Volume & Balance Mixer */}
-      <div className="bg-[#131620] border border-white/10 rounded-2xl p-5">
-        <div className="flex items-center gap-2 text-white font-bold mb-4">
-          <Sliders size={18} className="text-emerald-400" />
-          <span>Volume & Balance Mixer</span>
+      <div className="bg-[#131620] border border-white/10 rounded-2xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-white font-bold">
+            <Sliders size={18} className="text-emerald-400" />
+            <span>Volume & Balance Mixer</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] text-zinc-500 mr-1">Acoustic Presets:</span>
+            {[
+              { label: 'Softest (0)', val: 0 },
+              { label: 'Evening (6)', val: 6 },
+              { label: 'Normal (38)', val: 38 },
+              { label: 'Concert (90)', val: 90 },
+            ].map((p) => (
+              <button
+                key={p.label}
+                type="button"
+                onClick={() => setVolumeSmooth('main_acoustic', p.val)}
+                className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border transition-colors ${
+                  Math.abs(localVols.main_acoustic - p.val) <= 2
+                    ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                    : 'bg-white/5 border-white/10 text-zinc-300 hover:bg-white/10'
+                }`}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
         </div>
+        <p className="text-[11px] text-zinc-400 leading-relaxed">
+          Acoustic volume uses a fine-grained low-end curve so 0-20 is easy to dial in (0 is the softest acoustic hammer strike, not mute). For true whisper-quiet late-night listening, switch to <strong className="text-indigo-300">Quiet Mode</strong> above to engage the hammer rail + digital speakers.
+        </p>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-4">
           {volumeRows.map((row) => {
-            const val = state.volumes[row.key]
+            const val = localVols[row.key]
+            const isAcousticRow = row.key === 'main_acoustic'
+            const sliderVal = isAcousticRow ? hwToAcousticSlider(val) : val
+            const sliderMax = isAcousticRow ? 100 : 127
+            const step = isAcousticRow && val <= 20 ? 1 : 4
             return (
               <div key={row.key} className="space-y-1.5">
                 <div className="flex items-center justify-between">
@@ -324,20 +467,36 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
                   </div>
                   <div className="flex items-center gap-1.5 text-xs font-semibold tabular-nums text-zinc-300">
                     <Volume2 size={13} className="text-zinc-500" />
-                    <span>{Math.round((val / 127) * 100)}%</span>
+                    <span>{isAcousticRow && val === 0 ? 'Softest (0)' : `${val} / 127`}</span>
                   </div>
                 </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={127}
-                  value={val}
-                  onChange={(e) => {
-                    const v = Number(e.target.value)
-                    debounced(`vol_${row.key}`, () => api.setVolume(row.key, v), 70)
-                  }}
-                  className="w-full piano-slider"
-                />
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setVolumeSmooth(row.key, val - step)}
+                    className="w-6 h-6 rounded-full bg-white/8 hover:bg-white/15 text-zinc-300 flex items-center justify-center shrink-0"
+                  >
+                    <Minus size={12} />
+                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={sliderMax}
+                    value={sliderVal}
+                    onChange={(e) => {
+                      const raw = Number(e.target.value)
+                      setVolumeSmooth(row.key, isAcousticRow ? acousticSliderToHw(raw) : raw)
+                    }}
+                    className="flex-1 piano-slider"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setVolumeSmooth(row.key, val + step)}
+                    className="w-6 h-6 rounded-full bg-white/8 hover:bg-white/15 text-zinc-300 flex items-center justify-center shrink-0"
+                  >
+                    <Plus size={12} />
+                  </button>
+                </div>
               </div>
             )
           })}
@@ -475,6 +634,68 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Automatic Updates from GitHub */}
+      {updateInfo && (
+        <div className="bg-[#131620] border border-white/10 rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 text-white font-bold">
+              <Download size={17} className="text-emerald-400" />
+              <span>App Updates (GitHub)</span>
+              <span className="text-[11px] font-mono font-normal px-2 py-0.5 rounded-full bg-white/8 text-zinc-400">
+                {updateInfo.current_version} ({updateInfo.current_commit})
+              </span>
+            </div>
+            <p className="text-xs text-zinc-400">
+              {updateInfo.error ? (
+                <span className="text-amber-300">{updateInfo.error}</span>
+              ) : updateInfo.update_available ? (
+                <span className="text-emerald-300 font-semibold">
+                  New update available from GitHub! All your playlists and library data are preserved.
+                </span>
+              ) : (
+                <span>
+                  {updateInfo.status_message || 'Checks jheitzeb/disklavier-studio automatically every 6 hours.'}
+                </span>
+              )}
+            </p>
+            {!updateInfo.is_dev_checkout && (
+              <label className="inline-flex items-center gap-2 text-xs text-zinc-300 pt-1 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={updateInfo.auto_update}
+                  onChange={(e) => handleToggleAutoUpdate(e.target.checked)}
+                  className="accent-emerald-500"
+                />
+                <span>Automatically install updates from GitHub when piano is idle</span>
+              </label>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={checkingUpdate || applyingUpdate}
+              onClick={handleCheckUpdate}
+              className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 disabled:opacity-40 text-xs font-semibold text-white flex items-center gap-1.5"
+            >
+              <RefreshCw size={13} className={checkingUpdate ? 'animate-spin' : ''} />
+              <span>{checkingUpdate ? 'Checking...' : 'Check for Updates'}</span>
+            </button>
+            {updateInfo.update_available && !updateInfo.is_dev_checkout && (
+              <button
+                type="button"
+                disabled={applyingUpdate}
+                onClick={handleApplyUpdate}
+                className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-zinc-950 font-bold text-xs flex items-center gap-1.5"
+              >
+                <Download size={13} />
+                <span>{applyingUpdate ? 'Updating...' : 'Update & Restart'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   )
 }

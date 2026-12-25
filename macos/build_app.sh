@@ -25,8 +25,15 @@ lipo -create -output "$APP_BUNDLE/Contents/MacOS/Disklavier Studio" \
 chmod +x "$APP_BUNDLE/Contents/MacOS/Disklavier Studio"
 
 echo "Embedding self-contained backend, frontend/dist, and YouTube toolkit inside .app..."
+BUILD_COMMIT="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo 'release')"
+BUILD_TIME="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 rsync -a --exclude '__pycache__' --exclude '*.pyc' --exclude '.DS_Store' \
   "$ROOT_DIR/backend" "$APP_BUNDLE/Contents/Resources/app/"
+cat > "$APP_BUNDLE/Contents/Resources/app/backend/_build_info.py" <<EOF
+BUILD_VERSION = "v${VERSION}"
+BUILD_COMMIT = "${BUILD_COMMIT}"
+BUILD_TIME = "${BUILD_TIME}"
+EOF
 rsync -a --exclude '.DS_Store' \
   "$ROOT_DIR/frontend/dist" "$APP_BUNDLE/Contents/Resources/app/frontend/"
 rsync -a --exclude '__pycache__' --exclude '*.pyc' --exclude '.DS_Store' \

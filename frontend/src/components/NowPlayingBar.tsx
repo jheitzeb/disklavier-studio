@@ -17,11 +17,26 @@ import {
   Headphones,
   Music,
   Plus,
+  Minus,
   Loader2,
 } from 'lucide-react'
 import type { PianoState, QueueState, Song } from '../types'
 import { api, formatDuration } from '../api'
 import { Artwork } from './Artwork'
+
+// Perceptual curve for Mark IV acoustic mode so the quiet evening range (0..20)
+// gets ~35% of the slider travel instead of being crammed into the first few pixels.
+const ACOUSTIC_GAMMA = 1.75
+function sliderToHw(pct: number, isAcoustic: boolean): number {
+  const clamped = Math.max(0, Math.min(100, pct))
+  if (!isAcoustic) return Math.round((clamped / 100) * 127)
+  return Math.round(127 * Math.pow(clamped / 100, ACOUSTIC_GAMMA))
+}
+function hwToSlider(hw: number, isAcoustic: boolean): number {
+  const clamped = Math.max(0, Math.min(127, hw))
+  if (!isAcoustic) return Math.round((clamped / 127) * 100)
+  return Math.round(100 * Math.pow(clamped / 127, 1 / ACOUSTIC_GAMMA))
+}
 
 interface NowPlayingBarProps {
   state: PianoState
@@ -55,6 +70,7 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
     state.quiet_mode === 'quiet' ? state.volumes.main_quiet : state.volumes.main_acoustic
   )
   const volTimer = useRef<number | null>(null)
+  const volGuardUntil = useRef<number>(0)
   const seekGuardUntil = useRef<number>(0)
 
   const isPlaying = state.playback_status === 'play'
@@ -80,19 +96,35 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
     return () => window.clearInterval(id)
   }, [isPlaying, scrubbing, duration])
 
-  const activeVolKind = state.quiet_mode === 'quiet' ? 'main_quiet' : 'main_acoustic'
+  const isAcoustic = state.quiet_mode !== 'quiet'
+  const activeVolKind = isAcoustic ? 'main_acoustic' : 'main_quiet'
   const remoteVol = state.volumes[activeVolKind]
   useEffect(() => {
-    setLocalVol(remoteVol)
+    if (Date.now() > volGuardUntil.current) {
+      setLocalVol(remoteVol)
+    }
   }, [remoteVol, activeVolKind])
 
-  const handleVolumeChange = (val: number) => {
-    setLocalVol(val)
+  const commitHardwareVolume = (hwVal: number) => {
+    const clamped = Math.max(0, Math.min(127, Math.round(hwVal)))
+    setLocalVol(clamped)
+    volGuardUntil.current = Date.now() + 900
     if (volTimer.current) window.clearTimeout(volTimer.current)
     volTimer.current = window.setTimeout(() => {
-      api.setVolume(activeVolKind, val)
-    }, 80)
+      api.setVolume(activeVolKind, clamped)
+    }, 60)
   }
+
+  const handleSliderChange = (pct: number) => {
+    commitHardwareVolume(sliderToHw(pct, isAcoustic))
+  }
+
+  const stepVolume = (dir: -1 | 1) => {
+    const step = isAcoustic && localVol <= 20 ? 1 : 4
+    commitHardwareVolume(localVol + dir * step)
+  }
+
+  const sliderPct = hwToSlider(localVol, isAcoustic)
 
   const handleSeekCommit = async (val: number) => {
     setScrubbing(false)
@@ -287,18 +319,33 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
 
             {/* Compact Volume + Acoustic/Quiet card */}
             <div className="w-full bg-white/[0.06] rounded-xl p-3 space-y-2.5 border border-white/8">
-              <div className="flex items-center gap-2.5">
-                {localVol === 0 ? <VolumeX size={16} className="text-zinc-400" /> : <Volume2 size={16} className="text-emerald-400" />}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => stepVolume(-1)}
+                  title="Quieter (fine step)"
+                  className="w-7 h-7 rounded-full bg-white/10 hover:bg-white/18 text-zinc-200 flex items-center justify-center shrink-0"
+                >
+                  <Minus size={14} />
+                </button>
                 <input
                   type="range"
                   min={0}
-                  max={127}
-                  value={localVol}
-                  onChange={(e) => handleVolumeChange(Number(e.target.value))}
+                  max={100}
+                  value={sliderPct}
+                  onChange={(e) => handleSliderChange(Number(e.target.value))}
                   className="flex-1 piano-slider"
                 />
-                <span className="text-[11px] font-semibold tabular-nums text-zinc-300 w-8 text-right">
-                  {Math.round((localVol / 127) * 100)}%
+                <button
+                  type="button"
+                  onClick={() => stepVolume(1)}
+                  title="Louder (fine step)"
+                  className="w-7 h-7 rounded-full bg-white/10 hover:bg-white/18 text-zinc-200 flex items-center justify-center shrink-0"
+                >
+                  <Plus size={14} />
+                </button>
+                <span className="text-[11px] font-semibold tabular-nums text-zinc-300 min-w-[44px] text-right">
+                  {isAcoustic && localVol === 0 ? 'Softest' : `${localVol}/127`}
                 </span>
               </div>
 
@@ -575,16 +622,35 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
             <SlidersHorizontal size={16} />
           </button>
 
-          <div className="flex items-center gap-1.5 w-24 lg:w-28">
-            {localVol === 0 ? <VolumeX size={15} className="text-zinc-400 shrink-0" /> : <Volume2 size={15} className="text-zinc-300 shrink-0" />}
+          <div className="flex items-center gap-1.5 w-36 lg:w-44">
+            <button
+              type="button"
+              onClick={() => stepVolume(-1)}
+              title="Quieter (fine step)"
+              className="p-1 rounded-full text-zinc-400 hover:text-white hover:bg-white/10 shrink-0"
+            >
+              <Minus size={13} />
+            </button>
             <input
               type="range"
               min={0}
-              max={127}
-              value={localVol}
-              onChange={(e) => handleVolumeChange(Number(e.target.value))}
+              max={100}
+              value={sliderPct}
+              onChange={(e) => handleSliderChange(Number(e.target.value))}
               className="flex-1 piano-slider"
+              title={isAcoustic ? `Acoustic Volume: ${localVol}/127 (0 = Softest)` : `Quiet Volume: ${localVol}/127`}
             />
+            <button
+              type="button"
+              onClick={() => stepVolume(1)}
+              title="Louder (fine step)"
+              className="p-1 rounded-full text-zinc-400 hover:text-white hover:bg-white/10 shrink-0"
+            >
+              <Plus size={13} />
+            </button>
+            <span className="text-[10px] font-semibold tabular-nums text-zinc-400 w-7 text-right shrink-0">
+              {localVol === 0 && !isAcoustic ? <VolumeX size={13} /> : localVol}
+            </span>
           </div>
         </div>
       </footer>

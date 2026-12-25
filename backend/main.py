@@ -39,6 +39,7 @@ from .smb_upload import (
     sanitize_midi_filename,
     upload_midi_batch,
 )
+from .updater import AppUpdater
 from .youtube_ingest import (
     ToolkitInstaller,
     YouTubeIngestManager,
@@ -328,6 +329,10 @@ yt_mgr = YouTubeIngestManager(
     on_job_update=_on_youtube_job_update,
     on_piano_uploaded=_on_youtube_piano_uploaded,
 )
+updater = AppUpdater(
+    db=db,
+    is_busy_fn=lambda: piano.state.playback_status == "play" or yt_mgr.active_count() > 0 or sync_mgr.is_running(),
+)
 
 
 def _enrich_piano_state(state_dict: Dict[str, Any]) -> Dict[str, Any]:
@@ -349,11 +354,13 @@ async def lifespan(_app: FastAPI):
     # Try UPnP discovery briefly in background; connect immediately to saved/default IP
     await piano.start()
     await yt_mgr.start()
+    updater.start()
     stats = db.get_stats()
     # Auto-start initial library sync if we have a piano IP and DB is empty or partially synced
     if piano.host and (stats["total_songs"] == 0 or stats["synced_albums"] < stats["total_albums"]):
         await sync_mgr.start_sync(piano.host, force_all=False)
     yield
+    await updater.stop()
     await piano.stop_client()
 
 
@@ -498,6 +505,30 @@ async def websocket_endpoint(ws: WebSocket):
 
 
 # ---------- System & Discovery ----------
+class AutoUpdateSettingReq(BaseModel):
+    auto_update: bool
+
+
+@app.get("/api/update/status")
+async def update_status():
+    return updater.to_dict()
+
+
+@app.post("/api/update/check")
+async def update_check():
+    return await updater.check_for_updates()
+
+
+@app.post("/api/update/apply")
+async def update_apply():
+    return await updater.apply_update()
+
+
+@app.post("/api/update/settings")
+async def update_settings(req: AutoUpdateSettingReq):
+    return updater.set_auto_update(req.auto_update)
+
+
 @app.get("/api/status")
 async def get_status():
     lan_ip = get_lan_ip()
