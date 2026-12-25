@@ -6,7 +6,7 @@ A modern, Spotify-style Mac app and local Wi-Fi controller for **Yamaha Disklavi
 
 ## Features
 
-- **Paste a YouTube URL & Play It on Your Piano:** Paste in a YouTube URL of any piano rendition (or any track with a piano playing on it) and play it right on your piano at home. Uses a built-in one-click setup for open-source local models (**Demucs** stem separation + **Transkun** + **ByteDance Kong** high-resolution piano transcription), packages a verified two-hand Disklavier Mark IV (`-ym4.MID`) file, uploads it straight to your piano over Wi-Fi, automatically saves it to an **Added from YouTube** playlist, and lets you monitor every stage live (**Downloading -> Stemming -> Transcribing -> Refining -> Mark IV -> Upload**).
+- **Paste a YouTube URL & Play It on Your Piano:** Paste in a YouTube URL of a piano rendition (or a track with piano) from your own recordings, public-domain performances, or videos you have permission to use, and play it right on your piano at home. Uses a built-in one-click setup for open-source local models (**Demucs** stem separation + **Transkun** + **ByteDance Kong** high-resolution piano transcription), packages a verified two-hand Disklavier Mark IV (`-ym4.MID`) file, uploads it straight to your piano over Wi-Fi, automatically saves it to an **Added from YouTube** playlist, and lets you monitor every stage live (**Downloading -> Stemming -> Transcribing -> Refining -> Mark IV -> Upload**).
 - **Automatic Piano Discovery & Sleep/Wake Recovery:** Automatically finds your Disklavier Mark IV on Wi-Fi via UPnP SSDP + fast `/24` subnet port-3191 scanning. Automatically rescans if your router assigns a new DHCP IP and recovers cleanly after Mac sleep/wake.
 - **Full Library Sync & Instant Fuzzy Search:** Indexes all PianoSoft, User Library, Built-in Playlists, CD/Audio, Network, and Demo albums into a local SQLite database with typo-tolerant multi-word search across thousands of songs, artists, albums, and genres.
 - **Real Album Art & Artist Portraits:** Automatically resolves album covers and artist portraits from public music metadata APIs and caches them locally.
@@ -78,6 +78,8 @@ Disklavier Studio builds on these open-source projects:
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp), [FFmpeg](https://ffmpeg.org/), [mido](https://github.com/mido/mido), [pysmb](https://github.com/miketeo/pysmb), [FastAPI](https://fastapi.tiangolo.com/), [React](https://react.dev/), and [Lucide](https://lucide.dev/)
 
 ## Disclaimer & Note From the Author
+
+**Non-affiliation:** Disklavier Studio is an independent open-source project. It is not affiliated with, sponsored by, or endorsed by Yamaha Corporation. "Yamaha" and "Disklavier" are trademarks of Yamaha Corporation and are referenced solely to describe hardware compatibility.
 
 **Copyright notice:** Please do not use the YouTube transcription feature for copyrighted music you do not have the rights to use. That's not nice. For example, *Over the Rainbow* played live in Tokyo by Keith Jarrett in 1984 is the most exquisite, incredible, beautiful rendition of that song I have ever heard. There should be a way that the appropriate people get paid for that if you are going to have something that beautiful played in your own home on your own piano. Only use this feature with your own recordings, public domain works, or audio you have permission to transcribe.
 
