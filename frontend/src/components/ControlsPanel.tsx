@@ -19,6 +19,7 @@ import {
   Download,
   Minus,
   Plus,
+  HardDrive,
 } from 'lucide-react'
 import type { LibraryStats, NetworkInfo, PianoState, SyncStatus } from '../types'
 import { api } from '../api'
@@ -73,6 +74,17 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
   const [copied, setCopied] = useState(false)
   const [localVols, setLocalVols] = useState<PianoState['volumes']>(state.volumes)
   const [updateInfo, setUpdateInfo] = useState<UpdateStatus | null>(null)
+  const [storageInfo, setStorageInfo] = useState<{
+    on_piano_count: number
+    archived_count: number
+    total_custom_songs: number
+    cache_limit: number
+    max_per_folder: number
+    folder_count: number
+    vault_count: number
+    vault_bytes: number
+    scratch_bytes: number
+  } | null>(null)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [applyingUpdate, setApplyingUpdate] = useState(false)
   const timers = useRef<Record<string, number>>({})
@@ -96,6 +108,12 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (d) setUpdateInfo(d)
+      })
+      .catch(() => {})
+    fetch('/api/storage/stats')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d) setStorageInfo(d)
       })
       .catch(() => {})
   }, [])
@@ -636,6 +654,63 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Smart Piano Cache & Local Mac MIDI Vault */}
+      {storageInfo && (
+        <div className="bg-[#131620] border border-white/10 rounded-2xl p-5 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-white font-bold">
+              <HardDrive size={17} className="text-emerald-400" />
+              <span>Smart Piano Cache & Mac Vault</span>
+            </div>
+            <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300">
+              Auto-Rollover ({storageInfo.max_per_folder}/folder)
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+            <div className="rounded-xl bg-white/[0.04] border border-white/8 p-3 space-y-1.5">
+              <div className="text-zinc-400">Active on Piano (FromToPC)</div>
+              <div className="text-base font-extrabold text-white tabular-nums">
+                {storageInfo.on_piano_count} <span className="text-xs font-normal text-zinc-400">/ {storageInfo.cache_limit} cap</span>
+              </div>
+              <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+                <div
+                  className="h-full bg-emerald-400 rounded-full"
+                  style={{ width: `${Math.min(100, Math.round((storageInfo.on_piano_count / Math.max(1, storageInfo.cache_limit)) * 100))}%` }}
+                />
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-white/[0.04] border border-white/8 p-3 space-y-1">
+              <div className="text-zinc-400">Mac Local MIDI Vault</div>
+              <div className="text-base font-extrabold text-white tabular-nums">
+                {storageInfo.vault_count} songs{' '}
+                <span className="text-xs font-normal text-zinc-400">
+                  ({storageInfo.vault_bytes >= 1024 * 1024
+                    ? `${(storageInfo.vault_bytes / 1024 / 1024).toFixed(1)} MB`
+                    : `${Math.round(storageInfo.vault_bytes / 1024)} KB`})
+                </span>
+              </div>
+              <div className="text-[11px] text-zinc-500">
+                {storageInfo.archived_count > 0
+                  ? `${storageInfo.archived_count} archived off-piano (auto-restores on Play)`
+                  : 'Cold tracks auto-archive cleanly above cap'}
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-white/[0.04] border border-white/8 p-3 space-y-1">
+              <div className="text-zinc-400">Temp Audio & WAV Stems</div>
+              <div className="text-base font-extrabold text-emerald-300 tabular-nums">
+                {storageInfo.scratch_bytes < 1024 * 1024
+                  ? '0 MB'
+                  : `${(storageInfo.scratch_bytes / 1024 / 1024).toFixed(1)} MB`}
+              </div>
+              <div className="text-[11px] text-zinc-500">Auto-deleted after every YouTube conversion</div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Automatic Updates from GitHub */}
       {updateInfo && (

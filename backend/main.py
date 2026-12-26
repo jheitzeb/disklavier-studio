@@ -29,6 +29,13 @@ from .curated import (
 from .db import DATA_DIR, LibraryDB
 from .httpdb import LibrarySyncManager, fetch_albums_for_source, fetch_songs_for_album
 from .metadata import GENRE_DEFINITIONS, GENRE_MAP, classify_genres, normalize_search_text
+from .midi_vault import (
+    delete_from_vault,
+    enforce_piano_cache_limit,
+    get_storage_stats,
+    get_vault_path,
+    save_bytes_to_vault,
+)
 from .protocol import DisklavierClient, _get_local_ipv4, discover_disklavier_upnp
 from .queue_manager import QueueManager
 from .search import FuzzySearchIndex
@@ -39,6 +46,7 @@ from .smb_upload import (
     sanitize_folder_name,
     sanitize_midi_filename,
     upload_midi_batch,
+    upload_midi_file,
 )
 from .updater import AppUpdater
 from .youtube_ingest import (
@@ -442,6 +450,7 @@ async def _on_youtube_piano_uploaded(
         await loop.run_in_executor(None, _add_song_to_youtube_playlists, song["uid"], extra_pl)
         await loop.run_in_executor(None, search_index.refresh)
         await hub.broadcast("library_updated", db.get_stats())
+        await _enforce_smart_piano_cache_if_needed()
     return {"needs_index": False, "song_uid": song["uid"] if song else ""}
 
 
@@ -538,9 +547,40 @@ async def _refresh_network_catalog_from_piano(reason: str = "background", min_in
             pass
 
 
+def _protected_song_uids() -> Set[str]:
+    """Never evict songs that are currently playing or in the active Up Next queue."""
+    protected: Set[str] = set()
+    for item in queue_mgr.items:
+        if item.get("uid"):
+            protected.add(item["uid"])
+    cur_state = _enrich_piano_state(piano.state.to_dict())
+    cur_uid = (cur_state.get("current_song") or {}).get("uid")
+    if cur_uid:
+        protected.add(cur_uid)
+    return protected
+
+
+async def _enforce_smart_piano_cache_if_needed() -> None:
+    """If FromToPC exceeds the smart cache cap (default 600 songs), archive the coldest non-favorited songs
+    into the Mac MIDI vault and trim FromToPC so the Mark IV stays fast and logjam-free."""
+    if not piano.host or piano.state.playback_status == "play":
+        return
+    loop = asyncio.get_running_loop()
+    try:
+        res = await loop.run_in_executor(
+            None, enforce_piano_cache_limit, db, piano.host, _protected_song_uids()
+        )
+        if res.get("evicted", 0) > 0:
+            await piano.refresh_network_db(wait_timeout=12.0)
+            await _refresh_network_catalog_from_piano("smart_cache_evict", min_interval=0.0)
+    except Exception:
+        pass
+
+
 async def _verify_network_song_before_play(song: Dict[str, Any]) -> Dict[str, Any]:
-    """Before playing any `network` song, live-check its filename on the piano HTTPDB (~40ms).
-    If another Mac added/removed files on FromToPC and shifted indices, re-sync immediately and play the exact right song!"""
+    """Before playing any `network` song:
+    1. If archived in the Mac MIDI vault (on_piano == 0), restore it seamlessly to FromToPC and index it.
+    2. Live-check its filename on the piano HTTPDB (~40ms) so multi-Mac renumbering can never play the wrong song."""
     if not piano.host or song.get("source") != "network":
         return song
     expected_fn = (song.get("filename") or "").strip().lower()
@@ -548,6 +588,22 @@ async def _verify_network_song_before_play(song: Dict[str, Any]) -> Dict[str, An
         return song
     loop = asyncio.get_running_loop()
     try:
+        # 1. Transparent on-demand restore from Mac MIDI vault if archived off the piano
+        if int(song.get("on_piano", 1) or 0) == 0:
+            vpath = get_vault_path(song.get("vault_filename") or song.get("filename") or "")
+            if vpath and vpath.is_file():
+                target_folder = song.get("album_title") or "YouTube Additions"
+                if piano.state.playback_status == "play":
+                    await piano.stop()
+                    await asyncio.sleep(0.3)
+                uploaded_fn = await loop.run_in_executor(
+                    None, upload_midi_file, piano.host, vpath, target_folder, vpath.name
+                )
+                restored = await _sync_network_source_now(target_folder, uploaded_fn)
+                if restored:
+                    return restored
+
+        # 2. Live-check current slot on piano HTTPDB (~40ms)
         alb_id = int(song.get("album_id") or 0)
         order = int(song.get("display_order") or 0)
         if alb_id > 0 and order > 0:
@@ -839,7 +895,7 @@ async def get_status():
             "hostname_url": f"http://{socket.gethostname()}:{SERVER_PORT}",
         },
         "app": {
-            "version": updater.state.get("current_version", "v1.0.11"),
+            "version": updater.state.get("current_version", "v1.0.12"),
             "commit": updater.state.get("current_commit", ""),
             "update_available": bool(updater.state.get("update_available", False)),
         },
@@ -926,6 +982,12 @@ async def get_home():
     }
 
 
+@app.get("/api/storage/stats")
+async def storage_stats():
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, get_storage_stats, db)
+
+
 @app.delete("/api/songs/{song_uid:path}")
 async def delete_song_from_library(song_uid: str):
     """Permanently delete a song from the Disklavier (if network/uploaded) and from the app library, playlists, and favorites."""
@@ -962,6 +1024,8 @@ async def delete_song_from_library(song_uid: str):
 
     # Remove permanently from SQLite (for built-in read-only Yamaha hardware songs, hide from future re-syncs)
     db.delete_song_permanently(song_uid, hide_from_resync=not is_network)
+    if is_network:
+        delete_from_vault(song.get("vault_filename") or song.get("filename") or "")
 
     # Remove any matching YouTube history entry so dead Play buttons never linger
     fn_low = (song.get("filename") or "").strip().lower()
@@ -1794,6 +1858,7 @@ async def _finalize_network_index(
 
     await loop.run_in_executor(None, search_index.refresh)
     await hub.broadcast("library_updated", db.get_stats())
+    await _enforce_smart_piano_cache_if_needed()
 
     _pending_upload_state["pending_refresh"] = False
     _pending_upload_state["pending_files"] = []
@@ -1885,6 +1950,7 @@ async def upload_song_files(
         loop = asyncio.get_running_loop()
         clean_folder = sanitize_folder_name(folder_name)
         for raw_name, raw_bytes in midi_items:
+            save_bytes_to_vault(raw_name, raw_bytes)
             dur = compute_midi_duration_ms(raw_bytes)
             if dur > 0:
                 _pending_upload_state.setdefault("pending_durations", {})[sanitize_midi_filename(raw_name).lower()] = dur
@@ -1923,6 +1989,7 @@ async def import_from_local_path(req: PathImportReq):
         target_pl_id = created_pl["id"]
 
     for raw_name, raw_bytes in midi_items:
+        save_bytes_to_vault(raw_name, raw_bytes)
         dur = compute_midi_duration_ms(raw_bytes)
         if dur > 0:
             _pending_upload_state.setdefault("pending_durations", {})[sanitize_midi_filename(raw_name).lower()] = dur

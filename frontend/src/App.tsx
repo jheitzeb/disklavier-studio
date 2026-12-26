@@ -331,7 +331,7 @@ export default function App() {
               prev
                 ? { ...prev, update_available: Boolean(msg.data?.update_available) }
                 : {
-                    version: msg.data?.current_version || 'v1.0.11',
+                    version: msg.data?.current_version || 'v1.0.12',
                     commit: msg.data?.current_commit || '',
                     update_available: Boolean(msg.data?.update_available),
                   }

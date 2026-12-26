@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import io
+import os
 import re
 import struct
 import unicodedata
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from smb.SMBConnection import SMBConnection
 
 SHARE_NAME = "FromToPC"
+MAX_SONGS_PER_FOLDER = int(os.environ.get("DISKLAVIER_MAX_PER_FOLDER", "250"))
 
 
 def compute_midi_duration_ms(data: bytes) -> int:
@@ -158,6 +160,53 @@ def ensure_remote_dir(conn: SMBConnection, folder_name: str) -> str:
     return f"/{clean}"
 
 
+def _count_midis_in_dir(conn: SMBConnection, remote_dir: str) -> int:
+    try:
+        return sum(
+            1
+            for e in conn.listPath(SHARE_NAME, remote_dir)
+            if not e.isDirectory and not e.filename.startswith(".")
+        )
+    except Exception:
+        return 0
+
+
+def resolve_rollover_folder(
+    conn: SMBConnection,
+    base_folder: str,
+    max_per_folder: int = MAX_SONGS_PER_FOLDER,
+    incoming_filename: str = "",
+) -> str:
+    """Automatic folder rollover so no single FromToPC folder exceeds Mark IV's sweet spot (default 250 songs).
+    If a file with the same name already exists in one of the shards, overwrite in place instead of duplicating."""
+    clean_base = sanitize_folder_name(base_folder)
+    existing_dirs = {f.filename for f in conn.listPath(SHARE_NAME, "/") if f.isDirectory and not f.filename.startswith(".")}
+    target_low = incoming_filename.strip().lower()
+
+    # Check if filename already lives in an existing shard so updates overwrite cleanly
+    if target_low:
+        for idx in range(1, 50):
+            cand = clean_base if idx == 1 else f"{clean_base} {idx}"
+            if cand not in existing_dirs:
+                break
+            try:
+                for e in conn.listPath(SHARE_NAME, f"/{cand}"):
+                    if not e.isDirectory and e.filename.lower() == target_low:
+                        return f"/{cand}"
+            except Exception:
+                pass
+
+    # Otherwise pick the first shard with fewer than max_per_folder files
+    for idx in range(1, 50):
+        cand = clean_base if idx == 1 else f"{clean_base} {idx}"
+        if cand not in existing_dirs:
+            conn.createDirectory(SHARE_NAME, f"/{cand}")
+            return f"/{cand}"
+        if _count_midis_in_dir(conn, f"/{cand}") < max_per_folder:
+            return f"/{cand}"
+    return ensure_remote_dir(conn, clean_base)
+
+
 def upload_midi_file(host: str, local_path: Path, remote_folder: str = "YouTube Additions", remote_name: str = "") -> str:
     fname = sanitize_midi_filename(remote_name or local_path.name)
     data = local_path.read_bytes()
@@ -168,7 +217,7 @@ def upload_midi_bytes(host: str, filename: str, data: bytes, remote_folder: str 
     fname = sanitize_midi_filename(filename)
     conn = _open_smb(host)
     try:
-        rdir = ensure_remote_dir(conn, remote_folder)
+        rdir = resolve_rollover_folder(conn, remote_folder, incoming_filename=fname)
         conn.storeFile(SHARE_NAME, f"{rdir}/{fname}", io.BytesIO(data))
         return fname
     finally:
@@ -176,16 +225,60 @@ def upload_midi_bytes(host: str, filename: str, data: bytes, remote_folder: str 
 
 
 def upload_midi_batch(host: str, items: List[tuple[str, bytes]], remote_folder: str = "Uploaded Songs") -> List[str]:
-    """Upload multiple (filename, bytes) tuples over a single SMB connection."""
+    """Upload multiple (filename, bytes) tuples over a single SMB connection with automatic folder rollover."""
     conn = _open_smb(host)
     uploaded: List[str] = []
     try:
-        rdir = ensure_remote_dir(conn, remote_folder)
+        rdir = resolve_rollover_folder(conn, remote_folder)
+        cur_count = _count_midis_in_dir(conn, rdir)
         for raw_name, data in items:
+            if cur_count >= MAX_SONGS_PER_FOLDER:
+                rdir = resolve_rollover_folder(conn, remote_folder)
+                cur_count = _count_midis_in_dir(conn, rdir)
             fname = sanitize_midi_filename(raw_name)
             conn.storeFile(SHARE_NAME, f"{rdir}/{fname}", io.BytesIO(data))
             uploaded.append(fname)
+            cur_count += 1
         return uploaded
+    finally:
+        conn.close()
+
+
+def download_remote_midi_bytes(host: str, filename: str, folder_hint: str = "") -> Optional[bytes]:
+    """Download a MIDI file's bytes from the Disklavier FromToPC SMB share (used before smart cache eviction)."""
+    target_low = (filename or "").strip().lower()
+    if not target_low or not host:
+        return None
+    conn = _open_smb(host)
+    try:
+        dirs_to_check: List[str] = []
+        hint = (folder_hint or "").strip().strip("/")
+        if hint:
+            dirs_to_check.append(f"/{hint}")
+        dirs_to_check.append("/")
+        try:
+            for entry in conn.listPath(SHARE_NAME, "/"):
+                if entry.isDirectory and not entry.filename.startswith("."):
+                    dpath = f"/{entry.filename}"
+                    if dpath not in dirs_to_check:
+                        dirs_to_check.append(dpath)
+        except Exception:
+            pass
+
+        for dpath in dirs_to_check:
+            try:
+                entries = conn.listPath(SHARE_NAME, dpath)
+            except Exception:
+                continue
+            for e in entries:
+                if e.isDirectory or e.filename.startswith("."):
+                    continue
+                if e.filename.lower() == target_low:
+                    full_path = f"/{e.filename}" if dpath == "/" else f"{dpath}/{e.filename}"
+                    buf = io.BytesIO()
+                    conn.retrieveFile(SHARE_NAME, full_path, buf)
+                    return buf.getvalue()
+        return None
     finally:
         conn.close()
 

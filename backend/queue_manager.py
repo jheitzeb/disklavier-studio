@@ -317,10 +317,11 @@ class QueueManager:
         if seq != self._load_seq:
             return False
 
-        # 3. Fast-bounded live-verify for network songs (strict 2.5s timeout so slow HTTPDB can NEVER hang playback)
+        # 3. Live-verify network songs (2.5s cap for on-piano songs; 18s cap if restoring an archived vault song)
         if self._verify_song_fn and song.get("source") == "network":
+            verify_timeout = 18.0 if song.get("on_piano", 1) == 0 else 2.5
             try:
-                verified = await asyncio.wait_for(self._verify_song_fn(song), timeout=2.5)
+                verified = await asyncio.wait_for(self._verify_song_fn(song), timeout=verify_timeout)
                 if seq != self._load_seq:
                     return False
                 if verified:

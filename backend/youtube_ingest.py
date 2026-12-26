@@ -14,6 +14,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
+from .midi_vault import ensure_vault_dir, save_file_to_vault
 from .smb_upload import compute_midi_duration_ms, sanitize_folder_name, upload_midi_file
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -34,7 +35,6 @@ VENV_PY = Path(
     )
 )
 WORK_ROOT = DATA_DIR / "youtube_jobs"
-MIDI_BACKUP_DIR = DATA_DIR / "midi_backup"
 UPLOADED_AUDIO_DIR = DATA_DIR / "uploaded_audio"
 CURATED_DIR = Path(os.environ.get("CURATED_PIANO_DIR", "")) if os.environ.get("CURATED_PIANO_DIR") else Path("/nonexistent-curated-dir")
 CURATED_JSON = Path(os.environ.get("CURATED_PIANO_JSON", "")) if os.environ.get("CURATED_PIANO_JSON") else Path("/nonexistent-curated.json")
@@ -452,11 +452,11 @@ class YouTubeIngestManager:
 
     def _cleanup_stale_work_dirs(self) -> int:
         """Reclaim gigabytes of old WAV stems and downloaded audio left over from completed/failed jobs,
-        while preserving tiny (~18 KB) final -ym4.MID backups in DATA_DIR/midi_backup."""
+        while preserving tiny (~18 KB) final -ym4.MID copies in DATA_DIR/midi_vault."""
+        ensure_vault_dir()
         if not WORK_ROOT.exists():
             return 0
         removed = 0
-        MIDI_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
         for child in list(WORK_ROOT.iterdir()):
             if not child.is_dir():
                 continue
@@ -465,9 +465,7 @@ class YouTubeIngestManager:
                 continue
             try:
                 for mid in child.glob("Delivery/*-ym4.MID"):
-                    dest = MIDI_BACKUP_DIR / mid.name
-                    if not dest.exists():
-                        shutil.copy2(mid, dest)
+                    save_file_to_vault(mid, mid.name)
             except Exception:
                 pass
             try:
@@ -989,10 +987,9 @@ class YouTubeIngestManager:
             job["midi_filename"] = uploaded_fname
             self._log(job, f"Uploaded to piano folder '{job['target_folder']}/{uploaded_fname}'")
 
-            # Save a tiny (~18 KB) local backup of the final -ym4.MID before cleaning up large audio/WAV stems
+            # Save a tiny (~18 KB) copy in the Mac MIDI Vault before cleaning up large audio/WAV stems
             try:
-                MIDI_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(ym4_path, MIDI_BACKUP_DIR / uploaded_fname)
+                save_file_to_vault(ym4_path, uploaded_fname)
             except Exception:
                 pass
 

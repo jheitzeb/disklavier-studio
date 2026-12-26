@@ -75,6 +75,8 @@ class LibraryDB:
                         song_type TEXT NOT NULL DEFAULT '',
                         your_record INTEGER NOT NULL DEFAULT 0,
                         added_at REAL NOT NULL DEFAULT 0,
+                        on_piano INTEGER NOT NULL DEFAULT 1,
+                        vault_filename TEXT NOT NULL DEFAULT '',
                         search_blob TEXT NOT NULL DEFAULT ''
                     );
                     CREATE INDEX IF NOT EXISTS idx_songs_album ON songs(source, album_id, display_order);
@@ -129,6 +131,10 @@ class LibraryDB:
                 song_cols_init = {r["name"] for r in conn.execute("PRAGMA table_info(songs)")}
                 if "added_at" not in song_cols_init:
                     conn.execute("ALTER TABLE songs ADD COLUMN added_at REAL NOT NULL DEFAULT 0")
+                if "on_piano" not in song_cols_init:
+                    conn.execute("ALTER TABLE songs ADD COLUMN on_piano INTEGER NOT NULL DEFAULT 1")
+                if "vault_filename" not in song_cols_init:
+                    conn.execute("ALTER TABLE songs ADD COLUMN vault_filename TEXT NOT NULL DEFAULT ''")
                 cpl_cols = {r["name"] for r in conn.execute("PRAGMA table_info(custom_playlist_tracks)")}
                 if "song_filename" not in cpl_cols:
                     conn.execute("ALTER TABLE custom_playlist_tracks ADD COLUMN song_filename TEXT NOT NULL DEFAULT ''")
@@ -315,8 +321,9 @@ class LibraryDB:
                 song_cols = {r["name"] for r in conn.execute("PRAGMA table_info(songs)")}
                 has_artwork = "artwork_url" in song_cols
                 has_added_at = "added_at" in song_cols
+                has_vault = "on_piano" in song_cols and "vault_filename" in song_cols
 
-                # Snapshot prior metadata by filename so network re-indexing preserves durations, cover art, enriched titles, genres, added_at, and playlist links
+                # Snapshot prior metadata by filename so network re-indexing preserves durations, cover art, enriched titles, genres, added_at, vault links, and playlist links
                 prev_by_fn: Dict[str, Dict[str, Any]] = {}
                 prev_by_uid: Dict[str, Dict[str, Any]] = {}
                 extra_sel = ""
@@ -324,6 +331,8 @@ class LibraryDB:
                     extra_sel += ", artwork_url"
                 if has_added_at:
                     extra_sel += ", added_at"
+                if has_vault:
+                    extra_sel += ", on_piano, vault_filename"
                 select_cols = f"uid, filename, title, artist, primary_genre, genres_json, duration_ms, search_blob{extra_sel}"
                 for r in conn.execute(
                     f"SELECT {select_cols} FROM songs WHERE source = ? AND (album_uid = ? OR filename != '')",
@@ -338,6 +347,7 @@ class LibraryDB:
                 hidden_uids = {r["song_uid"] for r in conn.execute("SELECT song_uid FROM hidden_songs")}
                 now_ts = time.time()
                 uid_migrations: Dict[str, str] = {}
+                restored_archived_uids: List[str] = []
                 prepared_rows = []
                 for s in songs:
                     if s["uid"] in hidden_uids:
@@ -352,15 +362,20 @@ class LibraryDB:
                     search_blob = s["search_blob"]
                     artwork_url = s.get("artwork_url", "")
                     added_at_val = float(s.get("added_at") or 0.0)
+                    vault_fn_val = s.get("vault_filename", "")
                     if prev:
                         if prev["uid"] != s["uid"]:
                             uid_migrations[prev["uid"]] = s["uid"]
+                            if prev.get("on_piano") == 0:
+                                restored_archived_uids.append(prev["uid"])
                         if (duration_ms or 0) <= 0 and (prev.get("duration_ms") or 0) > 0:
                             duration_ms = prev["duration_ms"]
                         if not artwork_url and prev.get("artwork_url"):
                             artwork_url = prev["artwork_url"]
                         if added_at_val <= 0 and float(prev.get("added_at") or 0.0) > 0:
                             added_at_val = float(prev["added_at"])
+                        if not vault_fn_val and prev.get("vault_filename"):
+                            vault_fn_val = prev["vault_filename"]
                         # Preserve enriched YouTube/curated title, artist & genre on network re-syncs
                         if source == "network" and (prev.get("artwork_url") or (prev.get("duration_ms") or 0) > 0 or float(prev.get("added_at") or 0.0) > 0):
                             if prev.get("title"):
@@ -404,9 +419,17 @@ class LibraryDB:
                         row_tuple = row_tuple + (artwork_url,)
                     if has_added_at:
                         row_tuple = row_tuple + (added_at_val,)
+                    if has_vault:
+                        row_tuple = row_tuple + (1, vault_fn_val)
                     prepared_rows.append(row_tuple)
 
-                conn.execute("DELETE FROM songs WHERE album_uid = ?", (album_uid,))
+                if has_vault:
+                    # Never wipe archived (on_piano = 0) vault songs during normal piano syncs!
+                    conn.execute("DELETE FROM songs WHERE album_uid = ? AND on_piano = 1", (album_uid,))
+                    for old_arch_uid in restored_archived_uids:
+                        conn.execute("DELETE FROM songs WHERE uid = ?", (old_arch_uid,))
+                else:
+                    conn.execute("DELETE FROM songs WHERE album_uid = ?", (album_uid,))
                 insert_cols = [
                     "uid", "source", "song_id", "album_id", "album_uid", "display_order",
                     "raw_title", "title", "artist", "album_title", "primary_genre", "genres_json",
@@ -417,6 +440,8 @@ class LibraryDB:
                     insert_cols.append("artwork_url")
                 if has_added_at:
                     insert_cols.append("added_at")
+                if has_vault:
+                    insert_cols.extend(["on_piano", "vault_filename"])
                 placeholders_sql = ", ".join("?" for _ in insert_cols)
                 conn.executemany(
                     f"INSERT OR REPLACE INTO songs ({', '.join(insert_cols)}) VALUES ({placeholders_sql})",
@@ -436,6 +461,62 @@ class LibraryDB:
                 )
                 self._relink_custom_playlist_tracks_conn(conn, source, uid_migrations)
                 conn.commit()
+            finally:
+                conn.close()
+
+    def count_on_piano_network_songs(self) -> int:
+        with self._lock:
+            conn = self._connect()
+            try:
+                return int(
+                    conn.execute("SELECT COUNT(*) FROM songs WHERE source = 'network' AND on_piano = 1").fetchone()[0]
+                )
+            finally:
+                conn.close()
+
+    def count_archived_network_songs(self) -> int:
+        with self._lock:
+            conn = self._connect()
+            try:
+                return int(
+                    conn.execute("SELECT COUNT(*) FROM songs WHERE source = 'network' AND on_piano = 0").fetchone()[0]
+                )
+            finally:
+                conn.close()
+
+    def mark_song_archived(self, song_uid: str, vault_filename: str) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "UPDATE songs SET on_piano = 0, vault_filename = ? WHERE uid = ?",
+                    (vault_filename, song_uid),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def list_eviction_candidates(self, protected_uids: set, min_age_sec: float = 7 * 86400) -> List[Dict[str, Any]]:
+        """Return coldest on-piano network songs (never favorites, never protected/active/queued)."""
+        cutoff = time.time() - min_age_sec
+        with self._lock:
+            conn = self._connect()
+            try:
+                favs = {r["song_uid"] for r in conn.execute("SELECT song_uid FROM favorites")}
+                skip = set(protected_uids) | favs
+                rows = conn.execute(
+                    """
+                    SELECT * FROM songs
+                    WHERE source = 'network' AND on_piano = 1 AND filename != ''
+                    ORDER BY
+                        (CASE WHEN added_at > ? THEN 1 ELSE 0 END) ASC,
+                        last_played ASC,
+                        play_count ASC,
+                        added_at ASC
+                    """,
+                    (cutoff,),
+                ).fetchall()
+                return [dict(r) for r in rows if r["uid"] not in skip]
             finally:
                 conn.close()
 
