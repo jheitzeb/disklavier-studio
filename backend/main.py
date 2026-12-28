@@ -6,12 +6,14 @@ import asyncio
 import io
 import json
 import os
+import shutil
 import socket
+import tempfile
 import time
 import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, BinaryIO, Dict, List, Optional, Set, Union
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -50,6 +52,7 @@ from .smb_upload import (
 )
 from .updater import AppUpdater
 from .youtube_ingest import (
+    UPLOADED_AUDIO_DIR,
     ToolkitInstaller,
     YouTubeIngestManager,
     fetch_youtube_metadata,
@@ -154,7 +157,7 @@ async def _resolve_all_pending_youtube_jobs() -> int:
         yt_song = await _lookup_network_song_by_filename(job["midi_filename"])
         if yt_song:
             await loop.run_in_executor(None, _enrich_youtube_song_in_db, yt_song["uid"], job)
-            await loop.run_in_executor(None, _add_song_to_youtube_playlists, yt_song["uid"], job.get("playlist_id"))
+            await loop.run_in_executor(None, _add_transcription_to_playlists, yt_song["uid"], job)
             job["song_uid"] = yt_song["uid"]
             job["needs_index"] = False
             job["message"] = f"Ready to play on your Disklavier! ({job['midi_filename']})"
@@ -305,11 +308,13 @@ def _enrich_youtube_song_in_db(song_uid: str, job: Optional[Dict[str, Any]]) -> 
     new_art = row_dict.get("artwork_url") or thumb
     new_dur = row_dict["duration_ms"] if (row_dict.get("duration_ms") or 0) > 0 else dur_ms
 
+    local_import = YouTubeIngestManager.local_source(job) is not None or bool(job.get("source_filename"))
     itunes_genre = ""
-    try:
-        itunes_genre = artwork_svc.lookup_itunes_genre(new_title, new_artist)
-    except Exception:
-        itunes_genre = ""
+    if not local_import:
+        try:
+            itunes_genre = artwork_svc.lookup_itunes_genre(new_title, new_artist)
+        except Exception:
+            pass
 
     genres = classify_genres(
         raw_genre="",
@@ -326,8 +331,9 @@ def _enrich_youtube_song_in_db(song_uid: str, job: Optional[Dict[str, Any]]) -> 
     existing_added = float(row_dict.get("added_at") or 0.0)
     final_added = existing_added if existing_added > 0 else job_ts
 
+    origin = "uploaded" if local_import else "youtube"
     blob = normalize_search_text(
-        f"{new_title} {new_artist} {job.get('composer', '')} {row_dict['album_title']} {row_dict['filename']} {genre_names} {itunes_genre} youtube network"
+        f"{new_title} {new_artist} {job.get('composer', '')} {row_dict['album_title']} {row_dict['filename']} {genre_names} {itunes_genre} {origin} network"
     )
     with db._lock:
         conn = db._connect()
@@ -399,33 +405,32 @@ def _backfill_network_genres_and_dates() -> int:
     return updated
 
 
-def _add_song_to_youtube_playlists(song_uid: str, extra_playlist_id: Optional[int] = None) -> None:
-    """Always add YouTube songs to 'Added from YouTube' (auto-creating if needed), plus any optional custom playlist."""
-    if not song_uid:
+def _add_transcription_to_playlists(song_uid: str, job: Optional[Dict[str, Any]]) -> None:
+    if not song_uid or not job:
         return
+    playlist_ids = set()
+    if job.get("playlist_id"):
+        playlist_ids.add(job["playlist_id"])
+    if not job.get("source_filename") and YouTubeIngestManager.local_source(job) is None:
+        existing = db.list_custom_playlists()
+        yt_pl = next((p for p in existing if p["name"].strip().lower() == "added from youtube"), None)
+        if not yt_pl:
+            yt_pl = db.create_custom_playlist(
+                "Added from YouTube",
+                "Songs transcribed from YouTube and sent to your Disklavier",
+                "#10b981",
+            )
+        playlist_ids.add(yt_pl["id"])
+
     song_rec = db.get_song_by_uid(song_uid)
     song_fn_low = (song_rec.get("filename") or "").lower() if song_rec else ""
-    existing = db.list_custom_playlists()
-    yt_pl = next((p for p in existing if p["name"].strip().lower() == "added from youtube"), None)
-    if not yt_pl:
-        yt_pl = db.create_custom_playlist(
-            "Added from YouTube",
-            "Songs transcribed from YouTube and sent to your Disklavier",
-            "#10b981",
-        )
-    full_yt = db.get_custom_playlist(yt_pl["id"])
-    already_uids = {s["uid"] for s in (full_yt.get("songs") or [])} if full_yt else set()
-    already_fns = {(s.get("filename") or "").lower() for s in (full_yt.get("songs") or []) if s.get("filename")} if full_yt else set()
-    if song_uid not in already_uids and (not song_fn_low or song_fn_low not in already_fns):
-        db.add_songs_to_custom_playlist(yt_pl["id"], [song_uid])
-
-    if extra_playlist_id and extra_playlist_id != yt_pl["id"]:
-        full_extra = db.get_custom_playlist(extra_playlist_id)
-        if full_extra:
-            extra_uids = {s["uid"] for s in (full_extra.get("songs") or [])}
-            extra_fns = {(s.get("filename") or "").lower() for s in (full_extra.get("songs") or []) if s.get("filename")}
-            if song_uid not in extra_uids and (not song_fn_low or song_fn_low not in extra_fns):
-                db.add_songs_to_custom_playlist(extra_playlist_id, [song_uid])
+    for playlist_id in playlist_ids:
+        playlist = db.get_custom_playlist(playlist_id)
+        if playlist and not any(
+            s["uid"] == song_uid or (song_fn_low and (s.get("filename") or "").lower() == song_fn_low)
+            for s in playlist.get("songs") or []
+        ):
+            db.add_songs_to_custom_playlist(playlist_id, [song_uid])
 
 
 async def _on_youtube_piano_uploaded(
@@ -433,7 +438,9 @@ async def _on_youtube_piano_uploaded(
 ) -> Dict[str, Any]:
     if piano.state.playback_status == "play":
         _pending_upload_state["pending_refresh"] = True
-        if target_filename and target_filename not in _pending_upload_state["pending_files"]:
+        # Converted files are indexed through their jobs and carry their own playlist selection.
+        local_import = job is not None and YouTubeIngestManager.local_source(job) is not None
+        if not local_import and target_filename and target_filename not in _pending_upload_state["pending_files"]:
             _pending_upload_state["pending_files"].append(target_filename)
         if job:
             _pending_upload_state.setdefault("pending_youtube_jobs", []).append(job.get("id"))
@@ -446,8 +453,7 @@ async def _on_youtube_piano_uploaded(
     if song:
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, _enrich_youtube_song_in_db, song["uid"], job)
-        extra_pl = job.get("playlist_id") if job else None
-        await loop.run_in_executor(None, _add_song_to_youtube_playlists, song["uid"], extra_pl)
+        await loop.run_in_executor(None, _add_transcription_to_playlists, song["uid"], job)
         await loop.run_in_executor(None, search_index.refresh)
         await hub.broadcast("library_updated", db.get_stats())
         await _enforce_smart_piano_cache_if_needed()
@@ -539,6 +545,7 @@ async def _refresh_network_catalog_from_piano(reason: str = "background", min_in
                         j["song_uid"] = found["uid"]
                         j["needs_index"] = False
                         await loop.run_in_executor(None, _enrich_youtube_song_in_db, found["uid"], j)
+                        await loop.run_in_executor(None, _add_transcription_to_playlists, found["uid"], j)
             yt_mgr._save_jobs()
             await loop.run_in_executor(None, search_index.refresh)
             await hub.broadcast("library_updated", db.get_stats())
@@ -895,7 +902,7 @@ async def get_status():
             "hostname_url": f"http://{socket.gethostname()}:{SERVER_PORT}",
         },
         "app": {
-            "version": updater.state.get("current_version", "v1.0.12"),
+            "version": updater.state.get("current_version", "v1.0.13"),
             "commit": updater.state.get("current_commit", ""),
             "update_available": bool(updater.state.get("update_available", False)),
         },
@@ -1552,7 +1559,7 @@ async def youtube_status():
                     yt_mgr.jobs[j["id"]]["message"] = j["message"]
                     yt_mgr._save_jobs()
                 await loop.run_in_executor(None, _enrich_youtube_song_in_db, uid, j)
-                await loop.run_in_executor(None, _add_song_to_youtube_playlists, uid, j.get("playlist_id"))
+                await loop.run_in_executor(None, _add_transcription_to_playlists, uid, j)
                 backfilled = True
         if uid:
             if j.get("needs_index") or "finish indexing" in (j.get("message") or "").lower() or "piano was playing" in (j.get("message") or "").lower():
@@ -1598,7 +1605,7 @@ async def youtube_sync_job(job_id: str):
     if song:
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, _enrich_youtube_song_in_db, song["uid"], job)
-        await loop.run_in_executor(None, _add_song_to_youtube_playlists, song["uid"], job.get("playlist_id"))
+        await loop.run_in_executor(None, _add_transcription_to_playlists, song["uid"], job)
         job["song_uid"] = song["uid"]
         job["needs_index"] = False
         job["message"] = f"Ready to play on your Disklavier! ({job.get('midi_filename') or ''})"
@@ -1715,7 +1722,11 @@ _pending_upload_state: Dict[str, Any] = {
 }
 
 MIDI_EXTS = {".mid", ".midi"}
-AUDIO_EXTS = {".mp3", ".m4a", ".wav", ".flac", ".aac", ".ogg"}
+MEDIA_EXTS = {
+    ".aac", ".aif", ".aiff", ".alac", ".flac", ".m4a", ".mp3", ".ogg", ".opus", ".wav", ".wma",
+    ".m4v", ".mov", ".mp4", ".webm",
+}
+IMPORT_FORMATS = "MIDI, MIDI ZIP, MP3, M4A, WAV, FLAC, AAC, AIFF, ALAC, Ogg, Opus, WMA, MP4, M4V, MOV, or WebM"
 
 
 def _extract_midis_from_zip_bytes(data: bytes) -> List[tuple[str, bytes]]:
@@ -1732,32 +1743,130 @@ def _extract_midis_from_zip_bytes(data: bytes) -> List[tuple[str, bytes]]:
     return found
 
 
-def _collect_midis_from_local_path(raw_path: str) -> List[tuple[str, bytes]]:
-    p = Path(os.path.expanduser(raw_path.strip().strip('"').strip("'"))).resolve()
-    if not p.exists():
-        raise HTTPException(404, f"Path not found on this Mac: {p}")
-    items: List[tuple[str, bytes]] = []
-    if p.is_file():
-        suf = p.suffix.lower()
-        if suf in MIDI_EXTS:
-            items.append((p.name, p.read_bytes()))
-        elif suf == ".zip":
-            items.extend(_extract_midis_from_zip_bytes(p.read_bytes()))
-        else:
-            raise HTTPException(400, f"Unsupported file type: {p.suffix}. Use .MID, .MIDI, .ZIP, or a folder.")
-    else:
-        for child in sorted(p.rglob("*")):
-            if not child.is_file() or child.name.startswith(".") or "__MACOSX" in child.parts:
-                continue
-            suf = child.suffix.lower()
-            if suf in MIDI_EXTS:
-                items.append((child.name, child.read_bytes()))
-            elif suf == ".zip":
-                try:
-                    items.extend(_extract_midis_from_zip_bytes(child.read_bytes()))
-                except Exception:
-                    pass
-    return items
+def _collect_local_import(raw_path: str) -> tuple[List[tuple[str, bytes]], List[Path], List[str]]:
+    path = Path(os.path.expanduser(raw_path.strip().strip('"').strip("'"))).resolve()
+    if not path.exists():
+        raise HTTPException(404, f"Path not found on this Mac: {path}")
+    candidates = sorted(path.rglob("*")) if path.is_dir() else [path]
+    midi_items = []
+    media_paths = []
+    skipped = []
+    for child in candidates:
+        if not child.is_file() or child.name.startswith(".") or "__MACOSX" in child.parts:
+            continue
+        suffix = child.suffix.lower()
+        if suffix in MIDI_EXTS:
+            midi_items.append((child.name, child.read_bytes()))
+        elif suffix == ".zip":
+            try:
+                midi_items.extend(_extract_midis_from_zip_bytes(child.read_bytes()))
+            except zipfile.BadZipFile:
+                skipped.append(f"{child.name} (invalid ZIP)")
+        elif suffix in MEDIA_EXTS:
+            media_paths.append(child)
+        elif child == path:
+            skipped.append(child.name)
+    return midi_items, media_paths, skipped
+
+
+def _stage_import_media(source: Union[Path, BinaryIO], suffix: str) -> Path:
+    UPLOADED_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+    staged = tempfile.NamedTemporaryFile(dir=UPLOADED_AUDIO_DIR, suffix=suffix, delete=False)
+    path = Path(staged.name)
+    try:
+        with staged:
+            if isinstance(source, Path):
+                with source.open("rb") as file:
+                    shutil.copyfileobj(file, staged, length=1024 * 1024)
+            else:
+                source.seek(0)
+                shutil.copyfileobj(source, staged, length=1024 * 1024)
+    except OSError:
+        path.unlink(missing_ok=True)
+        raise
+    return path
+
+
+async def _import_music(
+    midi_items: List[tuple[str, bytes]],
+    media_items: List[tuple[str, Union[Path, BinaryIO]]],
+    skipped: List[str],
+    folder_name: str,
+    playlist_id: Optional[int],
+    create_playlist_name: str,
+    stop_to_index: bool,
+) -> Dict[str, Any]:
+    if media_items and not is_pipeline_available():
+        if not midi_items:
+            raise HTTPException(400, "Set up the local transcription engine in Processing to import audio and video.")
+        skipped.extend(f"{name} (transcription engine required)" for name, _ in media_items)
+        media_items = []
+
+    if not midi_items and not media_items:
+        detail = f"Choose {IMPORT_FORMATS} files."
+        if skipped:
+            detail += f" Skipped: {', '.join(skipped[:5])}"
+        raise HTTPException(400, detail)
+
+    clean_folder = sanitize_folder_name(folder_name)
+    created_pl = None
+    # Handle the direct upload before queuing media so a failed MIDI upload cannot queue duplicates on retry.
+    uploaded_names = []
+    if midi_items:
+        for raw_name, raw_bytes in midi_items:
+            save_bytes_to_vault(raw_name, raw_bytes)
+            dur = compute_midi_duration_ms(raw_bytes)
+            if dur > 0:
+                _pending_upload_state.setdefault("pending_durations", {})[sanitize_midi_filename(raw_name).lower()] = dur
+        uploaded_names = await asyncio.to_thread(upload_midi_batch, piano.host, midi_items, clean_folder)
+
+    if create_playlist_name.strip():
+        created_pl = db.create_custom_playlist(create_playlist_name.strip(), f"Imported to {clean_folder}", "#10b981")
+        playlist_id = created_pl["id"]
+
+    index_result = {"indexed": False, "needs_stop": False, "songs": [], "message": ""}
+    if uploaded_names:
+        index_result = await _finalize_network_index(
+            uploaded_names, playlist_id=playlist_id, stop_if_playing=stop_to_index
+        )
+
+    audio_jobs = []
+    for filename, source in media_items:
+        staged = None
+        try:
+            staged = await asyncio.to_thread(_stage_import_media, source, Path(filename).suffix.lower())
+            job = await yt_mgr.start_job(
+                url=str(staged),
+                title=Path(filename).stem,
+                target_folder=clean_folder,
+                playlist_id=playlist_id,
+                source_filename=filename,
+            )
+            audio_jobs.append(job)
+        except (OSError, RuntimeError):
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+            skipped.append(f"{filename} (could not queue for transcription)")
+
+    if not uploaded_names and not audio_jobs:
+        detail = ", ".join(skipped[:5])
+        raise HTTPException(400, f"No files could be imported. {detail}".strip())
+
+    if audio_jobs:
+        queued = f"Queued {len(audio_jobs)} for piano transcription."
+        index_result["message"] = " ".join(filter(None, [index_result["message"], queued]))
+
+    return {
+        "ok": True,
+        "folder": clean_folder,
+        "uploaded_count": len(uploaded_names),
+        "uploaded_files": uploaded_names,
+        "audio_jobs": audio_jobs,
+        "skipped": skipped,
+        "playlist_id": playlist_id,
+        "created_playlist": created_pl,
+        **index_result,
+    }
 
 
 async def _finalize_network_index(
@@ -1786,10 +1895,15 @@ async def _finalize_network_index(
         await asyncio.sleep(0.9)
 
     prev_album_count = len(db.list_albums(source="network", limit=500))
+    expected_files = set(uploaded_filenames)
+    expected_files.update(
+        job["midi_filename"] for job in yt_mgr.jobs.values()
+        if job["status"] == "done" and job.get("needs_index") and job.get("midi_filename")
+    )
     await piano.refresh_network_db(wait_timeout=15.0)
     # Give Mark IV embedded Linux time to finish committing all network_album rows; never delete mid-rebuild
     loop = asyncio.get_running_loop()
-    wait_sec = min(8.0, 2.5 + len(uploaded_filenames) * 0.08)
+    wait_sec = min(8.0, 2.5 + len(expected_files) * 0.08)
     for attempt in range(5):
         await asyncio.sleep(wait_sec if attempt == 0 else 2.5)
         net_albums = await loop.run_in_executor(None, fetch_albums_for_source, piano.host, "network")
@@ -1799,10 +1913,10 @@ async def _finalize_network_index(
         for alb in net_albums:
             await sync_mgr.sync_single_album(piano.host, "network", int(alb["album_id"]))
         if len(net_albums) >= prev_album_count:
-            if not uploaded_filenames:
+            if not expected_files:
                 break
             found_any = False
-            for ufn in uploaded_filenames:
+            for ufn in expected_files:
                 if await _lookup_network_song_by_filename(ufn):
                     found_any = True
                     break
@@ -1867,7 +1981,10 @@ async def _finalize_network_index(
     return {
         "indexed": True,
         "needs_stop": False,
-        "message": f"Uploaded and indexed {len(uploaded_filenames)} song(s) on your Disklavier!",
+        "message": (
+            f"Uploaded and indexed {len(uploaded_filenames)} song(s) on your Disklavier!"
+            if uploaded_filenames else "Piano library updated."
+        ),
         "songs": matched_songs,
     }
 
@@ -1879,10 +1996,15 @@ async def get_upload_folders():
         folders = await loop.run_in_executor(None, list_remote_folders, piano.host)
     except Exception:
         folders = []
+    pending_media = sum(
+        job["status"] == "done" and job.get("needs_index", False)
+        and YouTubeIngestManager.local_source(job) is not None
+        for job in yt_mgr.jobs.values()
+    )
     return {
         "folders": folders,
         "pending_refresh": _pending_upload_state["pending_refresh"],
-        "pending_count": len(_pending_upload_state["pending_files"]),
+        "pending_count": len(_pending_upload_state["pending_files"]) + pending_media,
         "piano_playing": piano.state.playback_status == "play",
     }
 
@@ -1895,119 +2017,42 @@ async def upload_song_files(
     create_playlist_name: str = Form(""),
     stop_to_index: bool = Form(False),
 ):
-    midi_items: List[tuple[str, bytes]] = []
-    audio_jobs: List[Dict[str, Any]] = []
-    skipped: List[str] = []
-
-    for f in files:
-        raw_name = Path(f.filename or "upload").name
-        if not raw_name or raw_name.startswith(".") or "__MACOSX" in (f.filename or ""):
+    midi_items = []
+    media_items = []
+    skipped = []
+    for file in files:
+        raw_name = Path(file.filename or "").name
+        if not raw_name or raw_name.startswith(".") or "__MACOSX" in Path(file.filename or "").parts:
             continue
-        data = await f.read()
-        suf = Path(raw_name).suffix.lower()
-        if suf in MIDI_EXTS:
-            midi_items.append((raw_name, data))
-        elif suf == ".zip":
+        suffix = Path(raw_name).suffix.lower()
+        if suffix in MIDI_EXTS:
+            midi_items.append((raw_name, await file.read()))
+        elif suffix == ".zip":
             try:
-                midi_items.extend(_extract_midis_from_zip_bytes(data))
+                midi_items.extend(_extract_midis_from_zip_bytes(await file.read()))
             except zipfile.BadZipFile:
-                skipped.append(f"{raw_name} (invalid zip)")
-        elif suf in AUDIO_EXTS and is_pipeline_available():
-            # Save locally and kick off audio -> MIDI transcription pipeline
-            audio_dir = DATA_DIR / "uploaded_audio"
-            audio_dir.mkdir(parents=True, exist_ok=True)
-            dest = audio_dir / f"{int(time.time())}_{raw_name}"
-            dest.write_bytes(data)
-            stem = Path(raw_name).stem
-            job = await yt_mgr.start_job(
-                url=str(dest),
-                title=stem,
-                artist="",
-                composer="",
-                solo=False,
-                target_folder=sanitize_folder_name(folder_name),
-            )
-            audio_jobs.append(job)
+                skipped.append(f"{raw_name} (invalid ZIP)")
+        elif suffix in MEDIA_EXTS:
+            media_items.append((raw_name, file.file))
         else:
             skipped.append(raw_name)
-
-    if not midi_items and not audio_jobs:
-        raise HTTPException(
-            400,
-            "No .MID, .MIDI, or .ZIP files found in that upload."
-            + (f" Skipped: {', '.join(skipped[:5])}" if skipped else ""),
-        )
-
-    target_pl_id = playlist_id
-    created_pl = None
-    if create_playlist_name.strip():
-        created_pl = db.create_custom_playlist(create_playlist_name.strip(), f"Uploaded to {folder_name}", "#10b981")
-        target_pl_id = created_pl["id"]
-
-    uploaded_names: List[str] = []
-    index_result: Dict[str, Any] = {"indexed": False, "needs_stop": False, "songs": [], "message": ""}
-    if midi_items:
-        loop = asyncio.get_running_loop()
-        clean_folder = sanitize_folder_name(folder_name)
-        for raw_name, raw_bytes in midi_items:
-            save_bytes_to_vault(raw_name, raw_bytes)
-            dur = compute_midi_duration_ms(raw_bytes)
-            if dur > 0:
-                _pending_upload_state.setdefault("pending_durations", {})[sanitize_midi_filename(raw_name).lower()] = dur
-        uploaded_names = await loop.run_in_executor(None, upload_midi_batch, piano.host, midi_items, clean_folder)
-        index_result = await _finalize_network_index(
-            uploaded_names,
-            playlist_id=target_pl_id,
-            stop_if_playing=stop_to_index,
-        )
-
-    return {
-        "ok": True,
-        "folder": sanitize_folder_name(folder_name),
-        "uploaded_count": len(uploaded_names),
-        "uploaded_files": uploaded_names,
-        "audio_jobs": audio_jobs,
-        "skipped": skipped,
-        "playlist_id": target_pl_id,
-        "created_playlist": created_pl,
-        **index_result,
-    }
+    return await _import_music(
+        midi_items, media_items, skipped, folder_name, playlist_id, create_playlist_name, stop_to_index
+    )
 
 
 @app.post("/api/upload/from-path")
 async def import_from_local_path(req: PathImportReq):
-    loop = asyncio.get_running_loop()
-    midi_items = await loop.run_in_executor(None, _collect_midis_from_local_path, req.path)
-    if not midi_items:
-        raise HTTPException(400, "No .MID or .MIDI files were found at that path.")
-
-    clean_folder = sanitize_folder_name(req.folder_name or Path(req.path).stem or "Uploaded Songs")
-    target_pl_id = req.playlist_id
-    created_pl = None
-    if req.create_playlist_name.strip():
-        created_pl = db.create_custom_playlist(req.create_playlist_name.strip(), f"Imported from {req.path}", "#10b981")
-        target_pl_id = created_pl["id"]
-
-    for raw_name, raw_bytes in midi_items:
-        save_bytes_to_vault(raw_name, raw_bytes)
-        dur = compute_midi_duration_ms(raw_bytes)
-        if dur > 0:
-            _pending_upload_state.setdefault("pending_durations", {})[sanitize_midi_filename(raw_name).lower()] = dur
-    uploaded_names = await loop.run_in_executor(None, upload_midi_batch, piano.host, midi_items, clean_folder)
-    index_result = await _finalize_network_index(
-        uploaded_names,
-        playlist_id=target_pl_id,
-        stop_if_playing=req.stop_to_index,
+    midi_items, media_paths, skipped = await asyncio.to_thread(_collect_local_import, req.path)
+    return await _import_music(
+        midi_items,
+        [(path.name, path) for path in media_paths],
+        skipped,
+        req.folder_name or Path(req.path).stem or "Uploaded Songs",
+        req.playlist_id,
+        req.create_playlist_name,
+        req.stop_to_index,
     )
-    return {
-        "ok": True,
-        "folder": clean_folder,
-        "uploaded_count": len(uploaded_names),
-        "uploaded_files": uploaded_names,
-        "playlist_id": target_pl_id,
-        "created_playlist": created_pl,
-        **index_result,
-    }
 
 
 @app.post("/api/upload/finish-index")

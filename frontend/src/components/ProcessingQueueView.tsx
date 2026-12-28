@@ -25,6 +25,8 @@ import {
 export interface YouTubeJob {
   id: string
   url: string
+  source_filename?: string
+  can_retry?: boolean
   title: string
   artist: string
   composer: string
@@ -185,7 +187,7 @@ export const ProcessingQueueView: React.FC<ProcessingQueueViewProps> = ({
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || 'Install failed to start')
       onInstallStateChanged(data)
-      onNotify('Started one-time local YouTube engine setup...')
+      onNotify('Started local transcription engine setup')
     } catch (err: any) {
       onNotify(err.message || 'Could not start setup')
     }
@@ -375,7 +377,7 @@ export const ProcessingQueueView: React.FC<ProcessingQueueViewProps> = ({
   const copyJobLog = (job: YouTubeJob) => {
     const text = [
       `Title: ${job.title || job.url}`,
-      `URL: ${job.url}`,
+      job.source_filename ? `File: ${job.source_filename}` : `URL: ${job.url}`,
       `Status: ${job.status}`,
       job.error ? `Error:\n${job.error}` : '',
       job.logs?.length ? `\nLogs:\n${job.logs.join('\n')}` : '',
@@ -398,10 +400,10 @@ export const ProcessingQueueView: React.FC<ProcessingQueueViewProps> = ({
         <div>
           <h1 className="text-xl sm:text-2xl font-extrabold text-white flex items-center gap-2">
             <Activity size={22} className="text-emerald-400" />
-            <span>YouTube & Processing Queue</span>
+            <span>Processing Queue</span>
           </h1>
           <p className="text-xs text-zinc-400 mt-0.5">
-            Queue one or more YouTube links. Each song downloads, stems, transcribes locally on this Mac, and uploads straight to your Disklavier.
+            Track local piano transcription and upload to your Disklavier for audio files, videos, and YouTube links.
           </p>
         </div>
 
@@ -429,7 +431,7 @@ export const ProcessingQueueView: React.FC<ProcessingQueueViewProps> = ({
             <div className="space-y-1 max-w-xl">
               <div className="text-sm font-bold text-white flex items-center gap-2">
                 <Download size={16} className="text-emerald-400" />
-                <span>One-Time Local YouTube Engine Setup</span>
+                <span>Local Transcription Engine</span>
               </div>
               <p className="text-xs text-zinc-300 leading-relaxed">
                 Install the free open-source piano transcription models (Demucs + Transkun + Kong + yt-dlp + ffmpeg) directly onto this Mac. Takes about 2-3 minutes once (~2 GB disk), then runs locally forever with zero API keys or fees.
@@ -443,7 +445,7 @@ export const ProcessingQueueView: React.FC<ProcessingQueueViewProps> = ({
               className="px-4 py-2 rounded-full bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-zinc-950 font-bold text-xs flex items-center gap-1.5 shrink-0"
             >
               {installing ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
-              <span>{installing ? 'Installing...' : installState?.status === 'failed' ? 'Retry Setup' : 'Install Local YouTube Engine'}</span>
+              <span>{installing ? 'Installing...' : installState?.status === 'failed' ? 'Retry Setup' : 'Install Transcription Engine'}</span>
             </button>
           </div>
 
@@ -649,7 +651,7 @@ export const ProcessingQueueView: React.FC<ProcessingQueueViewProps> = ({
                 {job.duration_sec && job.duration_sec > 1500 ? (
                   <div className="rounded-xl bg-amber-500/12 border border-amber-500/30 px-3 py-2 text-xs text-amber-200 flex items-center justify-between gap-2">
                     <span>
-                      Long video ({formatVideoLength(job.duration_sec)}) - transcribing very long videos can take a long time. Tap Abort if you added this by mistake.
+                      Long recording ({formatVideoLength(job.duration_sec)}). Transcription may take a while.
                     </span>
                   </div>
                 ) : null}
@@ -688,7 +690,9 @@ export const ProcessingQueueView: React.FC<ProcessingQueueViewProps> = ({
                         ) : (
                           <span className="w-2 h-2 rounded-full bg-current opacity-35 shrink-0" />
                         )}
-                        <span className="truncate">{st.shortLabel}</span>
+                        <span className="truncate">
+                          {job.source_filename && st.id === 'downloading' ? 'Decode' : st.shortLabel}
+                        </span>
                       </div>
                     )
                   })}
@@ -778,7 +782,7 @@ export const ProcessingQueueView: React.FC<ProcessingQueueViewProps> = ({
 
         {historyJobs.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-white/10 p-8 text-center text-xs text-zinc-500">
-            No completed or failed conversions yet. Paste any YouTube link above to get started.
+            No completed or failed conversions yet.
           </div>
         ) : (
           <div className="space-y-2">
@@ -872,7 +876,7 @@ export const ProcessingQueueView: React.FC<ProcessingQueueViewProps> = ({
                           </button>
                         </>
                       )}
-                      {(isFailed || job.status === 'cancelled') && (
+                      {(isFailed || job.status === 'cancelled') && job.can_retry !== false && (
                         <button
                           type="button"
                           onClick={() => handleRetry(job.id)}
@@ -908,7 +912,7 @@ export const ProcessingQueueView: React.FC<ProcessingQueueViewProps> = ({
                         </div>
                       )}
                       <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                        <span className="truncate font-mono">{job.url}</span>
+                        <span className="truncate font-mono">{job.source_filename || job.url}</span>
                         <button
                           type="button"
                           onClick={() => copyJobLog(job)}

@@ -120,9 +120,16 @@ def decode(path):
     print('Decoding stereo audio', flush=True)
     with tempfile.TemporaryDirectory() as tmp:
         wav = Path(tmp)/'decoded.wav'
-        subprocess.run(['ffmpeg', '-v', 'error', '-xerror', '-nostdin', '-i', str(path),
-                        '-map', '0:a:0', '-vn', '-ac', '2', '-ar', str(RATE),
-                        '-c:a', 'pcm_f32le', str(wav)], check=True)
+        result = subprocess.run(
+            ['ffmpeg', '-v', 'error', '-xerror', '-nostdin', '-protocol_whitelist', 'file',
+             '-i', str(path), '-map', '0:a:0', '-vn', '-ac', '2', '-ar', str(RATE),
+             '-c:a', 'pcm_f32le', str(wav)],
+            capture_output=True, text=True,
+        )
+        if result.returncode:
+            if 'matches no streams' in result.stderr:
+                raise ValueError('This file has no audio track.')
+            raise ValueError('Could not decode the audio track. Check that the file opens in a media player.')
         x, sr = sf.read(wav, dtype='float32')
     if sr != RATE or len(x) < RATE or not np.isfinite(x).all() or np.max(np.abs(x)) < 1e-7:
         raise ValueError('Missing, silent, or invalid source audio.')

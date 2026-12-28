@@ -35,7 +35,7 @@ VENV_PY = Path(
     )
 )
 WORK_ROOT = DATA_DIR / "youtube_jobs"
-UPLOADED_AUDIO_DIR = DATA_DIR / "uploaded_audio"
+UPLOADED_AUDIO_DIR = (DATA_DIR / "uploaded_audio").absolute()
 CURATED_DIR = Path(os.environ.get("CURATED_PIANO_DIR", "")) if os.environ.get("CURATED_PIANO_DIR") else Path("/nonexistent-curated-dir")
 CURATED_JSON = Path(os.environ.get("CURATED_PIANO_JSON", "")) if os.environ.get("CURATED_PIANO_JSON") else Path("/nonexistent-curated.json")
 
@@ -366,7 +366,7 @@ class ToolkitInstaller:
 
 
 class YouTubeIngestManager:
-    """Sequential FIFO queue for YouTube-to-Disklavier-MIDI transcription with live stage logs."""
+    """Sequential transcription queue for YouTube links and local audio or video."""
 
     def __init__(
         self,
@@ -421,12 +421,42 @@ class YouTubeIngestManager:
     def _save_jobs(self) -> None:
         try:
             items = [self.jobs[jid] for jid in self._order if jid in self.jobs]
-            self._jobs_file().write_text(json.dumps(items[:80], indent=2))
+            # Keep every pending job and every failed import with a source available for retry.
+            retained = [
+                job for i, job in enumerate(items)
+                if i < 80 or job["status"] in ("queued",) + ACTIVE_STATUSES
+                or (job["status"] == "failed" and self.local_source(job) is not None)
+            ]
+            path = self._jobs_file()
+            temp = path.with_suffix(".tmp")
+            temp.write_text(json.dumps(retained, indent=2))
+            temp.replace(path)
         except Exception:
             pass
 
+    @staticmethod
+    def local_source(job: Dict[str, Any]) -> Optional[Path]:
+        # Older uploads also used an absolute path under uploaded_audio as their URL.
+        path = Path(job.get("url", ""))
+        if path.is_absolute() and path.parent == UPLOADED_AUDIO_DIR:
+            return path
+        return None
+
+    def _remove_local_source(self, job: Dict[str, Any]) -> None:
+        path = self.local_source(job)
+        if path is not None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                self._log(job, f"Could not remove the temporary import: {exc}")
+
     def _serialize_job(self, job: Dict[str, Any]) -> Dict[str, Any]:
         out = dict(job)
+        local_path = self.local_source(job)
+        if local_path is not None:
+            out["source_filename"] = job.get("source_filename") or job["title"] or local_path.name
+            out["url"] = out["source_filename"]
+            out["can_retry"] = local_path.is_file()
         out["logs"] = list(job.get("logs", [])[-150:])
         if job.get("status") == "queued" and job["id"] in self._queue:
             out["queue_position"] = self._queue.index(job["id"]) + 1
@@ -511,10 +541,11 @@ class YouTubeIngestManager:
         solo: bool = False,
         target_folder: str = "YouTube Additions",
         playlist_id: Optional[int] = None,
+        source_filename: str = "",
     ) -> Dict[str, Any]:
         if not is_pipeline_available():
             raise RuntimeError(
-                "Local YouTube transcription engine is not installed yet. Click 'Install Local YouTube Engine' first."
+                "Set up the local transcription engine in Processing first."
             )
         jid = uuid.uuid4().hex[:10]
         clean_folder = sanitize_folder_name(target_folder or "YouTube Additions")
@@ -542,7 +573,9 @@ class YouTubeIngestManager:
             "error": "",
             "logs": [],
         }
-        self._log(job, f"Added to processing queue: {job['url']}")
+        if source_filename:
+            job["source_filename"] = source_filename
+        self._log(job, f"Added to processing queue: {source_filename or job['url']}")
         self.jobs[jid] = job
         self._order.insert(0, jid)
         self._queue.append(jid)
@@ -580,6 +613,10 @@ class YouTubeIngestManager:
             raise KeyError("Job not found")
         if job["status"] in ("queued",) + ACTIVE_STATUSES:
             return self._serialize_job(job)
+        local_path = self.local_source(job)
+        if local_path is not None and not local_path.is_file():
+            raise RuntimeError("The temporary import has been removed. Add the original file again.")
+        self._cancelled_ids.discard(jid)
         job["status"] = "queued"
         job["stage"] = "queued"
         job["progress"] = 0
@@ -653,8 +690,8 @@ class YouTubeIngestManager:
         # Case 1: Waiting in queue
         if jid in self._queue:
             self._queue.remove(jid)
-            self._cancelled_ids.add(jid)
             self._cleanup_job_files(jid)
+            self._remove_local_source(job)
             if remove_from_history:
                 self.jobs.pop(jid, None)
                 if jid in self._order:
@@ -681,6 +718,7 @@ class YouTubeIngestManager:
             self._log(job, "Abort requested by user.")
             if self._active_proc is not None:
                 self._kill_process_tree(self._active_proc)
+            self._remove_local_source(job)
             if remove_from_history:
                 self.jobs.pop(jid, None)
                 if jid in self._order:
@@ -696,6 +734,7 @@ class YouTubeIngestManager:
         if jid in self._order:
             self._order.remove(jid)
         self._cleanup_job_files(jid)
+        self._remove_local_source(job)
         self._save_jobs()
         return True
 
@@ -704,6 +743,7 @@ class YouTubeIngestManager:
         for jid in list(self._order):
             j = self.jobs.get(jid)
             if j and j.get("status") in ("done", "failed", "cancelled"):
+                self._remove_local_source(j)
                 self.jobs.pop(jid, None)
                 self._order.remove(jid)
                 removed += 1
@@ -745,7 +785,10 @@ class YouTubeIngestManager:
 
         try:
             # Step 1: Metadata lookup (skip if local uploaded audio file)
-            is_local_file = os.path.isfile(os.path.expanduser(job["url"]))
+            local_path = self.local_source(job)
+            is_local_file = local_path is not None
+            if local_path is not None and not local_path.is_file():
+                raise RuntimeError("The temporary import is missing. Add the original file again.")
             job["status"] = "downloading"
             job["stage"] = "downloading"
             job["progress"] = 8
@@ -981,8 +1024,13 @@ class YouTubeIngestManager:
             await self._emit(job)
 
             host = self._get_host()
+            remote_name = ym4_path.name
+            if is_local_file:
+                # Recordings from different cameras or folders often have the same basename.
+                stem = ym4_path.stem.removesuffix("-ym4")[:38]
+                remote_name = f"{stem} - {jid}-ym4.MID"
             uploaded_fname = await loop.run_in_executor(
-                None, upload_midi_file, host, ym4_path, job["target_folder"], ym4_path.name
+                None, upload_midi_file, host, ym4_path, job["target_folder"], remote_name
             )
             job["midi_filename"] = uploaded_fname
             self._log(job, f"Uploaded to piano folder '{job['target_folder']}/{uploaded_fname}'")
@@ -1002,13 +1050,14 @@ class YouTubeIngestManager:
                     if res.get("needs_index"):
                         job["needs_index"] = True
 
+            self._remove_local_source(job)
             job["status"] = "done"
             job["stage"] = "done"
             job["progress"] = 100
             if job["needs_index"]:
                 job["message"] = "Uploaded to piano! Tap Play to start now, or it will index automatically once the current song ends."
             else:
-                job["message"] = f"Ready to play on your Disklavier! ({ym4_path.name})"
+                job["message"] = f"Ready to play on your Disklavier! ({uploaded_fname})"
             job["finished_at"] = time.time()
             self._log(job, job["message"])
             await self._emit(job)
@@ -1034,10 +1083,6 @@ class YouTubeIngestManager:
                 shutil.rmtree(attempt_dir, ignore_errors=True)
             except Exception:
                 pass
-            # Also clean up temporary uploaded audio files inside DATA_DIR/uploaded_audio
-            try:
-                src_p = Path(os.path.expanduser(job.get("url", ""))).resolve()
-                if UPLOADED_AUDIO_DIR.exists() and UPLOADED_AUDIO_DIR.resolve() in src_p.parents:
-                    src_p.unlink(missing_ok=True)
-            except Exception:
-                pass
+            if jid in self._cancelled_ids:
+                self._remove_local_source(job)
+                self._cancelled_ids.discard(jid)

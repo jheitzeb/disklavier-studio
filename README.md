@@ -13,6 +13,7 @@ A modern, Spotify-style Mac app and local Wi-Fi controller for **Yamaha Disklavi
 - **Easy Custom Playlists & Up Next Queue:** Create, edit, reorder, shuffle, and play custom playlists anytime (even while the piano is playing), clone built-in piano playlists into editable copies, or push custom playlists back onto the piano hardware.
 - **Live Acoustic Piano Controls:** Play/pause/stop/next/prev, interactive progress scrubber, Acoustic vs. Quiet Mode, Main Volume & full Balance Mixer (Voice, TG, Audio, Headphones, Mic), Tempo (50%-150%), Transpose (-12 to +12 semitones), Part Cancel (Left/Right/Pedal/Accompaniment), and Standby/Wake.
 - **Upload MIDI Files, Folders & ZIPs Over Wi-Fi:** Drag and drop `.MID`, `.MIDI`, `.ZIP`, or entire folders straight onto your piano's `FromToPC` network share (built-in pure-Python SMB1 uploader).
+- **Import Audio & Video Recordings:** Choose files or folders in **Add Music → Upload Files**. The local transcription engine turns the piano in MP3, M4A, WAV, FLAC, AAC, AIFF, ALAC, Ogg, Opus, WMA, MP4, M4V, MOV, and WebM recordings into Mark IV MIDI. Follow progress in **Processing**.
 - **Control From Every Phone, iPad & Mac in the House:** Point any iPhone or iPad camera on the same Wi-Fi at the QR code in **Piano Studio**, then tap **Share -> Add to Home Screen**.
 
 ### Local YouTube-to-Piano Queue
@@ -36,8 +37,8 @@ A modern, Spotify-style Mac app and local Wi-Fi controller for **Yamaha Disklavi
 4. When macOS asks **"Disklavier Studio would like to find and connect to devices on your local network"**, click **Allow**.
 5. On first launch, Disklavier Studio sets up its local Python runtime (~15 seconds), automatically discovers your Disklavier on Wi-Fi, and syncs your full song library!
 
-### Optional: Enable Local YouTube Transcription
-Inside **Disklavier Studio**, click **Processing** in the left sidebar and click **Install Local YouTube Engine**. This performs a one-time local setup (~2 GB, ~2-3 minutes) of Python 3.11, `yt-dlp`, `ffmpeg`, PyTorch, Demucs, Transkun, and the verified Kong piano checkpoint. No Homebrew, `sudo`, or API keys required.
+### Optional: Enable Local Piano Transcription
+Inside **Disklavier Studio**, click **Processing** in the left sidebar and click **Install Transcription Engine**. This one-time setup enables audio and video imports and YouTube transcription. It installs Python 3.11, `yt-dlp`, `ffmpeg`, PyTorch, Demucs, Transkun, and the Kong piano checkpoint. No Homebrew, `sudo`, or API keys required.
 
 ## Run From Source (Developers)
 

@@ -24,7 +24,7 @@ interface AddMusicViewProps {
   installState: ToolkitInstallState | null
   pianoPlaying: boolean
   currentSongUid?: string
-  onJobsLoaded: (jobs: YouTubeJob[]) => void
+  onJobsLoaded: React.Dispatch<React.SetStateAction<YouTubeJob[]>>
   onInstallStateChanged: (state: ToolkitInstallState) => void
   onOpenProcessing: () => void
   onPlaySongUid: (uid: string) => void
@@ -39,8 +39,16 @@ interface UploadResult {
   needs_stop: boolean
   message: string
   songs: Song[]
+  audio_jobs?: YouTubeJob[]
   skipped?: string[]
 }
+
+const MEDIA_FORMATS = [
+  '.aac', '.aif', '.aiff', '.alac', '.flac', '.m4a', '.mp3', '.ogg', '.opus', '.wav', '.wma',
+  '.m4v', '.mov', '.mp4', '.webm',
+]
+const FILE_FORMATS = ['.mid', '.midi', '.zip', ...MEDIA_FORMATS]
+const extension = (name: string) => name.slice(name.lastIndexOf('.')).toLowerCase()
 
 export const AddMusicView: React.FC<AddMusicViewProps> = ({
   playlists,
@@ -84,6 +92,7 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
   const [ytAvailableLocal, setYtAvailableLocal] = useState(false)
   const ytAvailable = installState ? installState.available : ytAvailableLocal
   const ytInstalling = installState?.status === 'installing'
+  const hasMediaFiles = selectedFiles.some((file) => MEDIA_FORMATS.includes(extension(file.name)))
   const [ytUrl, setYtUrl] = useState('')
   const [ytTitle, setYtTitle] = useState('')
   const [ytArtist, setYtArtist] = useState('')
@@ -118,31 +127,42 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
 
   const addPickedFiles = (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return
-    const valid = Array.from(fileList).filter((f) => {
-      const n = f.name.toLowerCase()
-      return (
-        !f.name.startsWith('.') &&
-        (n.endsWith('.mid') ||
-          n.endsWith('.midi') ||
-          n.endsWith('.zip') ||
-          (ytAvailable && /\.(mp3|m4a|wav|flac|aac|ogg)$/.test(n)))
-      )
-    })
+    const files = Array.from(fileList).filter((f) =>
+      !f.name.startsWith('.') && !f.webkitRelativePath?.split('/').includes('__MACOSX')
+    )
+    const valid = files.filter((file) => FILE_FORMATS.includes(extension(file.name)))
     if (valid.length === 0) {
-      onNotify('Pick .MID, .MIDI, or .ZIP files (or a folder containing MIDI files)')
+      onNotify('Choose MIDI, a MIDI ZIP, or a supported audio or video file.')
       return
+    }
+    if (valid.length < files.length) {
+      onNotify(`Skipped ${files.length - valid.length} unsupported file(s)`)
     }
     setSelectedFiles((prev) => [...prev, ...valid])
     // If picking a folder, auto-suggest its folder name
-    const rel = (valid[0] as any).webkitRelativePath as string | undefined
-    if (rel && rel.includes('/')) {
+    const rel = valid[0].webkitRelativePath
+    if (rel?.includes('/')) {
       setFolderName(rel.split('/')[0])
     }
   }
 
+  const showImportResult = (data: UploadResult) => {
+    setLastResult(data)
+    const queuedJobs = data.audio_jobs || []
+    if (queuedJobs.length) {
+      onJobsLoaded((current) => {
+        const knownIds = new Set(current.map((job) => job.id))
+        return [...queuedJobs.filter((job) => !knownIds.has(job.id)).reverse(), ...current]
+      })
+    }
+    refreshFolders()
+    onLibraryChanged()
+    onNotify(data.message)
+  }
+
   const handleUploadSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (selectedFiles.length === 0 || uploading) return
+    if (selectedFiles.length === 0 || uploading || (hasMediaFiles && !ytAvailable)) return
     setUploading(true)
     setLastResult(null)
     try {
@@ -162,11 +182,8 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || 'Upload failed')
 
-      setLastResult(data)
       setSelectedFiles([])
-      refreshFolders()
-      onLibraryChanged()
-      onNotify(data.message || `Uploaded ${data.uploaded_count} song(s)`)
+      showImportResult(data)
     } catch (err: any) {
       onNotify(err.message || 'Upload error')
     } finally {
@@ -194,11 +211,8 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || 'Import failed')
 
-      setLastResult(data)
       setLocalPath('')
-      refreshFolders()
-      onLibraryChanged()
-      onNotify(data.message || `Imported ${data.uploaded_count} song(s)`)
+      showImportResult(data)
     } catch (err: any) {
       onNotify(err.message || 'Import error')
     } finally {
@@ -381,7 +395,7 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
             className="mt-0.5 accent-emerald-500"
           />
           <span>
-            <strong className="text-amber-200">Piano is currently playing:</strong> briefly stop playback to index the new songs immediately (otherwise they upload quietly and index automatically as soon as the current song ends).
+            <strong className="text-amber-200">Piano is currently playing.</strong> Stop playback to index direct MIDI uploads now. Converted files are indexed when playback stops or between tracks.
           </span>
         </label>
       )}
@@ -393,7 +407,7 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
       <div>
         <h1 className="text-xl sm:text-2xl font-extrabold text-white">Add Music to Piano</h1>
         <p className="text-xs text-zinc-400 mt-0.5">
-          Paste a YouTube link or upload MIDI files, folders, or ZIPs straight onto your Disklavier.
+          Add MIDI directly or transcribe piano from audio, video, or a YouTube link.
         </p>
       </div>
 
@@ -458,9 +472,9 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
             }`}
           >
             <FileArchive size={28} className="mx-auto text-emerald-400 mb-2" />
-            <div className="text-sm font-bold text-white">Drop .MID files or .ZIP archives here</div>
+            <div className="text-sm font-bold text-white">Drop MIDI, audio, or video files here</div>
             <p className="text-xs text-zinc-400 mt-0.5">
-              Or pick individual files or an entire folder from your computer
+              MIDI, MIDI ZIP, MP3, M4A, WAV, FLAC, AAC, AIFF, ALAC, Ogg, Opus, WMA, MP4, M4V, MOV, and WebM
             </p>
             <div className="flex flex-wrap items-center justify-center gap-2 mt-3.5">
               <button
@@ -468,7 +482,7 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
                 onClick={() => fileInputRef.current?.click()}
                 className="px-3.5 py-1.5 rounded-full bg-white text-zinc-950 font-bold text-xs"
               >
-                Choose Files / ZIP
+                Choose Files
               </button>
               <button
                 type="button"
@@ -482,8 +496,11 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
               ref={fileInputRef}
               type="file"
               multiple
-              accept=".mid,.midi,.zip,.mp3,.m4a,.wav"
-              onChange={(e) => addPickedFiles(e.target.files)}
+              accept={FILE_FORMATS.join(',')}
+              onChange={(e) => {
+                addPickedFiles(e.currentTarget.files)
+                e.currentTarget.value = ''
+              }}
               className="hidden"
             />
             <input
@@ -491,9 +508,21 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
               type="file"
               multiple
               webkitdirectory=""
-              onChange={(e) => addPickedFiles(e.target.files)}
+              onChange={(e) => {
+                addPickedFiles(e.currentTarget.files)
+                e.currentTarget.value = ''
+              }}
               className="hidden"
             />
+          </div>
+
+          <div className="text-xs text-zinc-400">
+            Audio and video are transcribed to piano MIDI locally on the host Mac.
+            {!ytAvailable && (
+              <button type="button" onClick={onOpenProcessing} className="ml-1 font-semibold text-emerald-400">
+                {ytInstalling ? 'View engine setup' : 'Set up the transcription engine'}
+              </button>
+            )}
           </div>
 
           {selectedFiles.length > 0 && (
@@ -527,11 +556,11 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
 
           <button
             type="submit"
-            disabled={selectedFiles.length === 0 || uploading}
+            disabled={selectedFiles.length === 0 || uploading || (hasMediaFiles && !ytAvailable)}
             className="w-full py-2.5 rounded-full bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-zinc-950 font-bold text-sm flex items-center justify-center gap-2"
           >
             {uploading ? <Loader2 size={16} className="animate-spin" /> : <Upload size={16} />}
-            <span>{uploading ? 'Uploading & Syncing to Piano...' : 'Upload to Piano'}</span>
+            <span>{uploading ? 'Importing…' : hasMediaFiles ? 'Import Files' : 'Upload to Piano'}</span>
           </button>
         </form>
       )}
@@ -541,7 +570,7 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
         <form onSubmit={handlePathImport} className="bg-[#18181b] border border-white/8 rounded-2xl p-4 space-y-4">
           <div>
             <label className="block text-[11px] font-semibold uppercase tracking-wider text-zinc-400 mb-1">
-              Folder, .MID, or .ZIP Path on Host Mac
+              File or Folder Path on Host Mac
             </label>
             <input
               type="text"
@@ -552,7 +581,7 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
               className="w-full px-3 py-2.5 rounded-lg bg-[#1c1c1e] border border-white/10 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-emerald-400 font-mono"
             />
             <p className="text-[11px] text-zinc-400 mt-1">
-              Tip: In Mac Finder, right-click any folder or ZIP, hold Option, and click "Copy as Pathname", then paste here. All .MID files inside (including subfolders & ZIPs) will be uploaded automatically.
+              In Finder, hold Option and right-click a file or folder to copy its pathname. Folders include supported audio, video, and MIDI files in subfolders, plus MIDI files inside ZIPs.
             </p>
           </div>
 
@@ -564,7 +593,7 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
             className="w-full py-2.5 rounded-full bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-zinc-950 font-bold text-sm flex items-center justify-center gap-2"
           >
             {importingPath ? <Loader2 size={16} className="animate-spin" /> : <FolderOpen size={16} />}
-            <span>{importingPath ? 'Importing & Syncing...' : 'Import Folder to Piano'}</span>
+            <span>{importingPath ? 'Importing…' : 'Import to Piano'}</span>
           </button>
         </form>
       )}
@@ -576,7 +605,7 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
             {!ytAvailable && (
               <div className="text-xs text-emerald-100 bg-emerald-500/12 border border-emerald-500/30 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3">
                 <div className="leading-relaxed max-w-md">
-                  <strong className="text-white block mb-0.5">One-Time Local YouTube Engine Setup</strong>
+                  <strong className="text-white block mb-0.5">Local Transcription Engine</strong>
                   Install the free open-source piano transcriber directly on this Mac (~2 GB, takes 2-3 minutes once). No API keys or fees.
                 </div>
                 <button
@@ -595,7 +624,7 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
                   className="px-3.5 py-2 rounded-full bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-zinc-950 font-bold text-xs flex items-center gap-1.5 shrink-0"
                 >
                   {ytInstalling ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
-                  <span>{ytInstalling ? `Installing (${installState?.progress || 0}%)...` : 'Install YouTube Engine'}</span>
+                  <span>{ytInstalling ? `Installing (${installState?.progress || 0}%)...` : 'Install Transcription Engine'}</span>
                 </button>
               </div>
             )}
@@ -765,7 +794,7 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
               <div>
                 <div className="text-sm font-bold text-white">{lastResult.message}</div>
                 <div className="text-xs text-zinc-400 mt-0.5">
-                  Saved in piano folder: <strong className="text-zinc-200">{lastResult.folder}</strong>
+                  Piano folder <strong className="text-zinc-200">{lastResult.folder}</strong>
                 </div>
               </div>
             </div>
@@ -780,6 +809,15 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
               </button>
             )}
           </div>
+
+          {Boolean(lastResult.audio_jobs?.length) && (
+            <button type="button" onClick={onOpenProcessing} className="text-xs font-semibold text-emerald-400">
+              View Processing Queue &rarr;
+            </button>
+          )}
+          {Boolean(lastResult.skipped?.length) && (
+            <p className="text-xs text-amber-200">Skipped {lastResult.skipped?.join(', ')}</p>
+          )}
 
           {lastResult.songs && lastResult.songs.length > 0 && (
             <div className="space-y-1 pt-2 border-t border-white/8">

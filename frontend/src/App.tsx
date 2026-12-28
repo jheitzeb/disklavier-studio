@@ -331,7 +331,7 @@ export default function App() {
               prev
                 ? { ...prev, update_available: Boolean(msg.data?.update_available) }
                 : {
-                    version: msg.data?.current_version || 'v1.0.12',
+                    version: msg.data?.current_version || 'v1.0.13',
                     commit: msg.data?.current_commit || '',
                     update_available: Boolean(msg.data?.update_available),
                   }
@@ -1073,7 +1073,7 @@ export default function App() {
                 <div className="flex items-center gap-2 min-w-0 text-xs text-emerald-200 font-medium">
                   <RefreshCw size={13} className="animate-spin shrink-0 text-emerald-400" />
                   <span className="truncate">
-                    Processing {activeYtCount} YouTube {activeYtCount === 1 ? 'song' : 'songs'} in queue...
+                    {activeYtCount} {activeYtCount === 1 ? 'item' : 'items'} in the transcription queue
                   </span>
                 </div>
                 <span className="text-[11px] font-bold text-emerald-300 shrink-0">View Queue &rarr;</span>
