@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import io
 import json
 import os
+import random
+import re
 import shutil
 import socket
 import tempfile
@@ -17,7 +20,7 @@ from typing import Any, BinaryIO, Dict, List, Optional, Set, Union
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -29,7 +32,7 @@ from .curated import (
     upload_curated_to_piano,
 )
 from .db import DATA_DIR, LibraryDB
-from .httpdb import LibrarySyncManager, fetch_albums_for_source, fetch_songs_for_album
+from .httpdb import SOURCES, LibrarySyncManager, fetch_albums_for_source, fetch_songs_for_album
 from .metadata import GENRE_DEFINITIONS, GENRE_MAP, classify_genres, normalize_search_text
 from .midi_vault import (
     delete_from_vault,
@@ -116,7 +119,7 @@ def _has_pending_index() -> bool:
     if _pending_upload_state.get("pending_refresh"):
         return True
     for j in yt_mgr.jobs.values():
-        if j.get("status") == "done" and j.get("midi_filename") and (j.get("needs_index") or not j.get("song_uid")):
+        if j.get("status") == "done" and not j.get("mac_only") and j.get("midi_filename") and (j.get("needs_index") or not j.get("song_uid")):
             return True
     return False
 
@@ -150,11 +153,11 @@ async def _resolve_all_pending_youtube_jobs() -> int:
     resolved = 0
     _pending_upload_state["pending_youtube_jobs"] = []
     for job in list(yt_mgr.jobs.values()):
-        if job.get("status") != "done" or not job.get("midi_filename"):
+        if job.get("status") != "done" or job.get("mac_only") or not job.get("midi_filename"):
             continue
         if job.get("song_uid") and not job.get("needs_index"):
             continue
-        yt_song = await _lookup_network_song_by_filename(job["midi_filename"])
+        yt_song = await _lookup_network_song_by_filename(job["midi_filename"], job.get("target_folder", ""))
         if yt_song:
             await loop.run_in_executor(None, _enrich_youtube_song_in_db, yt_song["uid"], job)
             await loop.run_in_executor(None, _add_transcription_to_playlists, yt_song["uid"], job)
@@ -460,25 +463,38 @@ async def _on_youtube_piano_uploaded(
     return {"needs_index": False, "song_uid": song["uid"] if song else ""}
 
 
-async def _lookup_network_song_by_filename(target_filename: str) -> Optional[Dict[str, Any]]:
+async def _lookup_network_song_by_filename(
+    target_filename: str, folder: str = ""
+) -> Optional[Dict[str, Any]]:
     if not target_filename:
         return None
-    sanitized = sanitize_midi_filename(target_filename)
-    prefix = sanitized[:-4][:60].lower() if sanitized.lower().endswith(".mid") else sanitized[:60].lower()
+    filename = sanitize_midi_filename(target_filename).casefold()
     with db._lock:
         conn = db._connect()
         try:
-            row = conn.execute(
-                "SELECT uid FROM songs WHERE source = 'network' AND (LOWER(filename) = LOWER(?) OR LOWER(filename) = LOWER(?)) LIMIT 1",
-                (target_filename, sanitized),
-            ).fetchone()
-            if not row and len(prefix) >= 16:
-                row = conn.execute(
-                    "SELECT uid FROM songs WHERE source = 'network' AND LOWER(filename) LIKE ? LIMIT 1",
-                    (f"{prefix}%",),
-                ).fetchone()
-            if row:
-                return db.get_song_by_uid(row["uid"])
+            rows = conn.execute(
+                """
+                SELECT uid, album_title FROM songs
+                WHERE source = 'network' AND LOWER(filename) IN (?, ?)
+                """,
+                (target_filename.casefold(), filename),
+            ).fetchall()
+            if folder:
+                folder = folder.casefold()
+                matching = [
+                    row for row in rows
+                    if row["album_title"].casefold() == folder
+                    or (row["album_title"].casefold().startswith(folder + " ")
+                        and row["album_title"][len(folder) + 1:].isdigit())
+                ]
+                if len(matching) == 1:
+                    return db.get_song_by_uid(matching[0]["uid"])
+                # Legacy uploads reused filenames across albums. A match in another
+                # album is only safe after a folder rename when the name is unique.
+                if len(rows) == 1 and not re.search(r" - [a-f0-9]{10}-ym4\.mid$", filename):
+                    return None
+            if len(rows) == 1:
+                return db.get_song_by_uid(rows[0]["uid"])
         finally:
             conn.close()
     return None
@@ -500,7 +516,7 @@ async def _sync_network_source_now(target_folder: str = "", target_filename: str
         for alb in net_albums:
             await sync_mgr.sync_single_album(piano.host, "network", int(alb["album_id"]))
         if target_filename:
-            found_song = await _lookup_network_song_by_filename(target_filename)
+            found_song = await _lookup_network_song_by_filename(target_filename, target_folder)
             if found_song and len(net_albums) >= prev_album_count:
                 break
         elif len(net_albums) >= prev_album_count:
@@ -539,8 +555,8 @@ async def _refresh_network_catalog_from_piano(reason: str = "background", min_in
             await loop.run_in_executor(None, enrich_network_songs_from_curated, db)
             # Re-link all completed YouTube jobs in case another Mac shifted song_ids
             for j in list(yt_mgr.jobs.values()):
-                if j.get("status") == "done" and j.get("midi_filename"):
-                    found = await _lookup_network_song_by_filename(j["midi_filename"])
+                if j.get("status") == "done" and not j.get("mac_only") and j.get("midi_filename"):
+                    found = await _lookup_network_song_by_filename(j["midi_filename"], j.get("target_folder", ""))
                     if found and found["uid"] != j.get("song_uid"):
                         j["song_uid"] = found["uid"]
                         j["needs_index"] = False
@@ -622,12 +638,12 @@ async def _verify_network_song_before_play(song: Dict[str, Any]) -> Dict[str, An
                 return song
         # Drift detected! Re-sync network catalog right now and resolve true current slot by filename
         await _refresh_network_catalog_from_piano("pre_play_drift", min_interval=0.0)
-        resolved = await _lookup_network_song_by_filename(expected_fn)
-        if resolved:
+        resolved = await _lookup_network_song_by_filename(expected_fn, song.get("album_title", ""))
+        if resolved and resolved["on_piano"]:
             return resolved
-    except Exception:
-        pass
-    return song
+    except Exception as exc:
+        raise RuntimeError("Could not verify this track on the piano. Re-sync the library and try again.") from exc
+    raise RuntimeError("This track could not be located on the piano. Re-sync the library and try again.")
 
 
 async def _on_piano_authenticated() -> None:
@@ -734,7 +750,7 @@ class PlaySongReq(BaseModel):
 
 
 class PlayContextReq(BaseModel):
-    context_type: str  # "album" | "custom_playlist" | "artist" | "genre" | "favorites"
+    context_type: str  # "album", "custom_playlist", "artist", "genre", "source", or "favorites"
     source: Optional[str] = None
     album_id: Optional[int] = None
     playlist_id: Optional[int] = None
@@ -809,6 +825,7 @@ class YouTubeAddReq(BaseModel):
     composer: str = ""
     solo: bool = False
     folder_name: str = "YouTube Additions"
+    mac_only: bool = False
     playlist_id: Optional[int] = None
 
 
@@ -816,6 +833,7 @@ class YouTubeBatchAddReq(BaseModel):
     urls: str
     solo: bool = False
     folder_name: str = "YouTube Additions"
+    mac_only: bool = False
     playlist_id: Optional[int] = None
 
 
@@ -825,6 +843,7 @@ class PathImportReq(BaseModel):
     playlist_id: Optional[int] = None
     create_playlist_name: str = ""
     stop_to_index: bool = False
+    mac_only: bool = False
 
 
 class FinishIndexReq(BaseModel):
@@ -895,6 +914,7 @@ async def get_status():
         "queue": queue_mgr.to_dict(),
         "sync": sync_mgr.status,
         "stats": db.get_stats(),
+        "processing_count": yt_mgr.active_count(),
         "network": {
             "lan_ip": lan_ip,
             "port": SERVER_PORT,
@@ -955,9 +975,23 @@ async def set_piano_host(req: PianoHostReq):
     return {"ok": True, "ip": ip}
 
 
+async def _refresh_network_for_resync() -> bool:
+    if piano.state.playback_status == "play" or piano.state.power != "on":
+        return False
+    ok = await piano.refresh_network_db(wait_timeout=15, require_confirmation=True)
+    if ok:
+        await asyncio.sleep(2)
+    return ok
+
+
 @app.post("/api/sync")
 async def trigger_sync(force: bool = False):
-    started = await sync_mgr.start_sync(piano.host, force_all=force)
+    _require_piano_connected()
+    if force and (piano.state.playback_status == "play" or piano.state.power != "on"):
+        raise HTTPException(409, "Turn on the piano and stop playback before re-syncing.")
+    started = await sync_mgr.start_sync(
+        piano.host, force_all=force, refresh_network=_refresh_network_for_resync if force else None
+    )
     return {"started": started, "sync": sync_mgr.status}
 
 
@@ -989,6 +1023,22 @@ async def get_home():
     }
 
 
+@app.get("/api/library/export.csv")
+def export_library():
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(["Source", "Album", "Artist", "Song", "Track", "Duration (seconds)", "Filename"])
+    for row in db.library_export_rows():
+        values = list(row)
+        # Treat piano-supplied names as text when a spreadsheet opens the CSV.
+        for index in (0, 1, 2, 3, 6):
+            if values[index].lstrip().startswith(("=", "+", "-", "@")):
+                values[index] = "'" + values[index]
+        writer.writerow(values)
+    return Response(output.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition": 'attachment; filename="Disklavier Library.csv"'})
+
+
 @app.get("/api/storage/stats")
 async def storage_stats():
     loop = asyncio.get_running_loop()
@@ -1003,6 +1053,9 @@ async def delete_song_from_library(song_uid: str):
         raise HTTPException(404, "Song not found")
 
     is_network = song.get("source") == "network"
+    on_piano = is_network and song.get("on_piano", 1) == 1
+    if on_piano:
+        _require_piano_connected()
     cur_state = _enrich_piano_state(piano.state.to_dict())
     cur_uid = (cur_state.get("current_song") or {}).get("uid") or ""
     if cur_uid == song_uid or (
@@ -1013,11 +1066,9 @@ async def delete_song_from_library(song_uid: str):
         await piano.stop()
         await asyncio.sleep(0.35)
 
-    await queue_mgr.remove_song_uid(song_uid)
-
     deleted_remote_path = ""
     loop = asyncio.get_running_loop()
-    if is_network and piano.host and song.get("filename"):
+    if on_piano:
         try:
             deleted_remote_path = await loop.run_in_executor(
                 None,
@@ -1027,18 +1078,27 @@ async def delete_song_from_library(song_uid: str):
                 song.get("album_title", ""),
             )
         except Exception as exc:
-            raise HTTPException(502, f"Could not delete file from Disklavier share: {exc}")
+            raise HTTPException(502, f"Could not delete file from Disklavier share: {exc}") from exc
+        if not deleted_remote_path:
+            raise HTTPException(409, "The file is no longer in this piano folder. Re-sync the library and try again.")
+
+    await queue_mgr.remove_song_uid(song_uid)
 
     # Remove permanently from SQLite (for built-in read-only Yamaha hardware songs, hide from future re-syncs)
     db.delete_song_permanently(song_uid, hide_from_resync=not is_network)
-    if is_network:
-        delete_from_vault(song.get("vault_filename") or song.get("filename") or "")
+    vault_filename = song.get("vault_filename") or song.get("filename") or ""
+    if is_network and vault_filename and not db.has_other_network_copies(song_uid, vault_filename):
+        delete_from_vault(vault_filename)
 
     # Remove any matching YouTube history entry so dead Play buttons never linger
     fn_low = (song.get("filename") or "").strip().lower()
     yt_changed = False
     for jid, j in list(yt_mgr.jobs.items()):
-        if j.get("song_uid") == song_uid or (fn_low and (j.get("midi_filename") or "").strip().lower() == fn_low):
+        if j.get("song_uid") == song_uid or (
+            not j.get("song_uid") and not j.get("mac_only") and fn_low
+            and (j.get("midi_filename") or "").strip().lower() == fn_low
+            and (j.get("target_folder") or "").casefold() == song.get("album_title", "").casefold()
+        ):
             yt_mgr.jobs.pop(jid, None)
             yt_changed = True
     if yt_changed:
@@ -1046,7 +1106,7 @@ async def delete_song_from_library(song_uid: str):
         await hub.broadcast("youtube_jobs_sync", yt_mgr.list_jobs())
 
     # Ask the Disklavier to rebuild its network DB so the deleted file disappears on the piano and all other Macs
-    if is_network and piano.host:
+    if deleted_remote_path:
         if piano.state.playback_status != "play":
             await _sync_network_source_now()
         else:
@@ -1076,7 +1136,7 @@ async def get_recently_added_songs(limit: int = Query(40, ge=1, le=200)):
         uid = j.get("song_uid") or ""
         song = db.get_song_by_uid(uid) if uid else None
         if not song and j.get("midi_filename"):
-            song = await _lookup_network_song_by_filename(j["midi_filename"])
+            song = await _lookup_network_song_by_filename(j["midi_filename"], j.get("target_folder", ""))
         if song and song["uid"] not in seen:
             seen.add(song["uid"])
             ordered.append(song)
@@ -1232,9 +1292,7 @@ async def get_all_playlists():
 
 @app.post("/api/playlists")
 async def create_playlist(req: PlaylistCreateReq):
-    pl = db.create_custom_playlist(req.name, req.description, req.color)
-    if req.song_uids:
-        pl = db.add_songs_to_custom_playlist(pl["id"], req.song_uids)
+    pl = db.create_custom_playlist(req.name, req.description, req.color, req.song_uids)
     search_index.refresh()
     return pl
 
@@ -1386,6 +1444,12 @@ async def play_context(req: PlayContextReq):
             sort=req.sort or "popular",
             source=req.source or "all",
         )["songs"]
+    elif req.context_type == "source" and req.source in SOURCES + ["all"]:
+        name = {
+            "network": "From/To PC", "pianosoft": "PianoSoft", "user": "User Library",
+            "audio": "Audio", "demo": "Demo", "playlist": "Piano Playlists", "all": "All Albums",
+        }[req.source]
+        songs = db.list_songs_for_source(req.source)
     elif req.context_type == "favorites":
         name = "Liked Songs"
         songs = db.list_favorites()
@@ -1410,6 +1474,9 @@ async def play_context(req: PlayContextReq):
                 start_idx = i
                 matched_start = True
                 break
+
+    if req.shuffle and not matched_start:
+        start_idx = random.randrange(len(songs))
 
     _require_piano_connected()
     ok = await queue_mgr.play_song_list(
@@ -1542,11 +1609,11 @@ async def youtube_status():
     backfilled = False
     # Backfill and verify song_uid (healing any multi-Mac renumbering drift), duration_ms, and 'Added from YouTube' playlist
     for j in jobs:
-        if j.get("status") != "done":
+        if j.get("status") != "done" or j.get("mac_only"):
             continue
         uid = j.get("song_uid") or ""
         if j.get("midi_filename"):
-            live_song = await _lookup_network_song_by_filename(j["midi_filename"])
+            live_song = await _lookup_network_song_by_filename(j["midi_filename"], j.get("target_folder", ""))
             if live_song and live_song["uid"] != uid:
                 uid = live_song["uid"]
                 j["song_uid"] = uid
@@ -1587,11 +1654,47 @@ async def youtube_status():
     }
 
 
+@app.get("/api/youtube/jobs/{job_id}/midi")
+def download_conversion(job_id: str):
+    job = yt_mgr.jobs.get(job_id)
+    path = get_vault_path(job.get("midi_filename", "")) if job and job.get("status") == "done" else None
+    if not path:
+        raise HTTPException(404, "This MIDI is no longer in the Mac vault.")
+    filename = sanitize_midi_filename(job.get("title") or path.name)
+    return FileResponse(path, media_type="audio/midi", filename=filename)
+
+
+@app.post("/api/youtube/jobs/{job_id}/send-to-piano")
+async def send_conversion_to_piano(job_id: str):
+    job = yt_mgr.jobs.get(job_id)
+    if not job or job.get("status") != "done":
+        raise HTTPException(404, "Completed conversion not found")
+    if not job.get("mac_only") or job.get("sending_to_piano"):
+        raise HTTPException(409, "This conversion is already being sent or is on the piano.")
+    _require_piano_connected()
+    path = get_vault_path(job.get("midi_filename", ""))
+    if not path:
+        raise HTTPException(404, "This MIDI is no longer in the Mac vault.")
+    job["sending_to_piano"] = True
+    try:
+        await asyncio.to_thread(upload_midi_file, piano.host, path, job["target_folder"], path.name)
+    except Exception as exc:
+        raise HTTPException(502, f"Could not send MIDI to the piano: {exc}") from exc
+    finally:
+        job.pop("sending_to_piano", None)
+    job.update(mac_only=False, needs_index=True, message="Sent to piano. Indexing will finish when the piano is idle.")
+    await yt_mgr._emit(job)
+    await _on_state_change(piano.state.to_dict())
+    return yt_mgr._serialize_job(job)
+
+
 @app.post("/api/youtube/jobs/{job_id}/sync")
 async def youtube_sync_job(job_id: str):
     job = yt_mgr.jobs.get(job_id)
     if not job:
         raise HTTPException(404, "Job not found")
+    if job.get("mac_only"):
+        raise HTTPException(409, "Send this conversion to the piano first.")
     # If the user explicitly clicked Play on an unindexed song while another song is playing,
     # stop playback briefly so the Mark IV allows <refresh_db source_id="network" />.
     if piano.state.playback_status == "play":
@@ -1640,7 +1743,7 @@ async def youtube_add(req: YouTubeAddReq):
         urls = parse_youtube_urls(req.url)
         if len(urls) > 1:
             jobs = await yt_mgr.start_batch(
-                req.url, solo=req.solo, target_folder=req.folder_name, playlist_id=req.playlist_id
+                req.url, solo=req.solo, target_folder=req.folder_name, playlist_id=req.playlist_id, mac_only=req.mac_only
             )
             return {"batch": True, "jobs": jobs, **jobs[0]}
         target_url = urls[0] if urls else req.url.strip()
@@ -1652,6 +1755,7 @@ async def youtube_add(req: YouTubeAddReq):
             solo=req.solo,
             target_folder=req.folder_name,
             playlist_id=req.playlist_id,
+            mac_only=req.mac_only,
         )
         return job
     except Exception as exc:
@@ -1666,6 +1770,7 @@ async def youtube_add_batch(req: YouTubeBatchAddReq):
             solo=req.solo,
             target_folder=req.folder_name,
             playlist_id=req.playlist_id,
+            mac_only=req.mac_only,
         )
         return {"jobs": jobs, "count": len(jobs)}
     except Exception as exc:
@@ -1795,6 +1900,7 @@ async def _import_music(
     playlist_id: Optional[int],
     create_playlist_name: str,
     stop_to_index: bool,
+    mac_only: bool,
 ) -> Dict[str, Any]:
     if media_items and not is_pipeline_available():
         if not midi_items:
@@ -1807,6 +1913,9 @@ async def _import_music(
         if skipped:
             detail += f" Skipped: {', '.join(skipped[:5])}"
         raise HTTPException(400, detail)
+
+    if mac_only and midi_items:
+        raise HTTPException(400, "Choose audio or video files to convert and save on the Mac. Existing MIDI files are already ready to keep on the Mac.")
 
     clean_folder = sanitize_folder_name(folder_name)
     created_pl = None
@@ -1821,7 +1930,7 @@ async def _import_music(
         uploaded_names = await asyncio.to_thread(upload_midi_batch, piano.host, midi_items, clean_folder)
 
     if create_playlist_name.strip():
-        created_pl = db.create_custom_playlist(create_playlist_name.strip(), f"Imported to {clean_folder}", "#10b981")
+        created_pl = db.create_custom_playlist(create_playlist_name.strip(), "", "#10b981")
         playlist_id = created_pl["id"]
 
     index_result = {"indexed": False, "needs_stop": False, "songs": [], "message": ""}
@@ -1841,6 +1950,7 @@ async def _import_music(
                 target_folder=clean_folder,
                 playlist_id=playlist_id,
                 source_filename=filename,
+                mac_only=mac_only,
             )
             audio_jobs.append(job)
         except (OSError, RuntimeError):
@@ -1859,6 +1969,7 @@ async def _import_music(
     return {
         "ok": True,
         "folder": clean_folder,
+        "mac_only": mac_only,
         "uploaded_count": len(uploaded_names),
         "uploaded_files": uploaded_names,
         "audio_jobs": audio_jobs,
@@ -2016,6 +2127,7 @@ async def upload_song_files(
     playlist_id: Optional[int] = Form(None),
     create_playlist_name: str = Form(""),
     stop_to_index: bool = Form(False),
+    mac_only: bool = Form(False),
 ):
     midi_items = []
     media_items = []
@@ -2037,7 +2149,7 @@ async def upload_song_files(
         else:
             skipped.append(raw_name)
     return await _import_music(
-        midi_items, media_items, skipped, folder_name, playlist_id, create_playlist_name, stop_to_index
+        midi_items, media_items, skipped, folder_name, playlist_id, create_playlist_name, stop_to_index, mac_only
     )
 
 
@@ -2052,6 +2164,7 @@ async def import_from_local_path(req: PathImportReq):
         req.playlist_id,
         req.create_playlist_name,
         req.stop_to_index,
+        req.mac_only,
     )
 
 

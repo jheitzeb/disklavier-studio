@@ -32,6 +32,7 @@ export interface YouTubeJob {
   composer: string
   solo?: boolean
   target_folder?: string
+  mac_only?: boolean
   status: string
   stage?: string
   progress: number
@@ -369,6 +370,21 @@ export const ProcessingQueueView: React.FC<ProcessingQueueViewProps> = ({
       }
     } catch (err: any) {
       onNotify(err.message || 'Could not sync from piano')
+    } finally {
+      setSyncingJobId(null)
+    }
+  }
+
+  const handleSendToPiano = async (job: YouTubeJob) => {
+    setSyncingJobId(job.id)
+    try {
+      const res = await fetch(`/api/youtube/jobs/${job.id}/send-to-piano`, { method: 'POST' })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.detail || 'Could not send MIDI to the piano')
+      onJobsChanged(jobs.map((item) => (item.id === job.id ? data : item)))
+      onNotify(data.message)
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not send MIDI to the piano')
     } finally {
       setSyncingJobId(null)
     }
@@ -825,6 +841,24 @@ export const ProcessingQueueView: React.FC<ProcessingQueueViewProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5 pl-7 sm:pl-0 sm:shrink-0">
+                      {isDone && job.mac_only && (
+                        <button
+                          type="button"
+                          disabled={syncingJobId !== null}
+                          onClick={() => handleSendToPiano(job)}
+                          className="px-3 py-1.5 rounded-full bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-zinc-950 font-bold text-xs"
+                        >
+                          {syncingJobId === job.id ? 'Sending...' : 'Send to Piano'}
+                        </button>
+                      )}
+                      {isDone && job.midi_filename && (
+                        <a
+                          href={`/api/youtube/jobs/${job.id}/midi`}
+                          className="px-2.5 py-1.5 rounded-full bg-white/10 hover:bg-white/15 text-zinc-100 font-semibold text-xs flex items-center gap-1"
+                        >
+                          <Download size={13} /> Download MIDI
+                        </a>
+                      )}
                       {isDone && job.song_uid && (
                         <>
                           <button
@@ -851,7 +885,7 @@ export const ProcessingQueueView: React.FC<ProcessingQueueViewProps> = ({
                           </button>
                         </>
                       )}
-                      {isDone && !job.song_uid && (
+                      {isDone && !job.song_uid && !job.mac_only && (
                         <>
                           <button
                             type="button"

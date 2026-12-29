@@ -21,6 +21,7 @@ interface AddToPlaylistModalProps {
   onAddToExisting: (playlistId: number, song: Song) => Promise<void>
   onCreateAndAdd: (name: string, color: string, song?: Song) => Promise<void>
   createOnly?: boolean
+  resultCount?: number
 }
 
 export const AddToPlaylistModal: React.FC<AddToPlaylistModalProps> = ({
@@ -30,10 +31,12 @@ export const AddToPlaylistModal: React.FC<AddToPlaylistModalProps> = ({
   onAddToExisting,
   onCreateAndAdd,
   createOnly = false,
+  resultCount = 0,
 }) => {
   const [creating, setCreating] = useState(createOnly || playlists.length === 0)
   const [name, setName] = useState('')
   const [color, setColor] = useState(COLOR_SWATCHES[0])
+  const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [addedId, setAddedId] = useState<number | null>(null)
 
@@ -41,9 +44,12 @@ export const AddToPlaylistModal: React.FC<AddToPlaylistModalProps> = ({
     e.preventDefault()
     if (!name.trim() || busy) return
     setBusy(true)
+    setError('')
     try {
       await onCreateAndAdd(name.trim(), color, song || undefined)
       onClose()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not save playlist.')
     } finally {
       setBusy(false)
     }
@@ -52,10 +58,13 @@ export const AddToPlaylistModal: React.FC<AddToPlaylistModalProps> = ({
   const handlePick = async (pl: CustomPlaylist) => {
     if (!song || busy) return
     setBusy(true)
+    setError('')
     try {
       await onAddToExisting(pl.id, song)
       setAddedId(pl.id)
       setTimeout(onClose, 380)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not save playlist.')
     } finally {
       setBusy(false)
     }
@@ -75,6 +84,7 @@ export const AddToPlaylistModal: React.FC<AddToPlaylistModalProps> = ({
             <h3 className="text-base font-bold text-white">
               {createOnly ? 'Create New Playlist' : 'Add to Playlist'}
             </h3>
+            {resultCount > 0 && <p className="text-xs text-zinc-400 mt-0.5">{resultCount} songs from search</p>}
             {song && (
               <p className="text-xs text-zinc-400 truncate mt-0.5">
                 {song.title} {song.artist ? `- ${song.artist}` : ''}
@@ -91,6 +101,7 @@ export const AddToPlaylistModal: React.FC<AddToPlaylistModalProps> = ({
         </div>
 
         <div className="p-5 max-h-[70vh] overflow-y-auto space-y-4">
+          {error && <p role="alert" className="text-sm text-rose-300">{error}</p>}
           {!createOnly && (
             <button
               type="button"

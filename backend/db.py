@@ -8,7 +8,10 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
+from collections import defaultdict
 from typing import Any, Dict, List, Optional
+
+from .metadata import normalize_search_text
 
 DATA_DIR = Path(os.environ.get("DISKLAVIER_DATA_DIR", str(Path(__file__).resolve().parent.parent / "data")))
 DB_PATH = DATA_DIR / "disklavier.db"
@@ -177,8 +180,10 @@ class LibraryDB:
                 conn.close()
 
     # ---------- Albums & Songs Upsert ----------
-    def upsert_albums(self, source: str, albums: List[Dict[str, Any]], allow_delete: bool = True) -> None:
-        if not albums:
+    def upsert_albums(
+        self, source: str, albums: List[Dict[str, Any]], allow_delete: bool = True, allow_empty: bool = False
+    ) -> None:
+        if not albums and not allow_empty:
             # Never wipe cached albums if the piano returned an empty list (e.g. mid remake_db)
             return
         now = time.time()
@@ -233,12 +238,16 @@ class LibraryDB:
                         ),
                     )
                 # Remove deleted albums for this source only when explicitly allowed
-                if allow_delete and seen_uids:
+                if allow_delete:
                     existing_uids = set(existing.keys())
                     to_delete = existing_uids - seen_uids
                     for del_uid in to_delete:
-                        conn.execute("DELETE FROM songs WHERE album_uid = ?", (del_uid,))
-                        conn.execute("DELETE FROM albums WHERE uid = ?", (del_uid,))
+                        conn.execute("DELETE FROM songs WHERE album_uid = ? AND on_piano = 1", (del_uid,))
+                        conn.execute(
+                            "DELETE FROM albums WHERE uid = ? AND NOT EXISTS (SELECT 1 FROM songs WHERE album_uid = ?)",
+                            (del_uid, del_uid),
+                        )
+                        conn.execute("UPDATE albums SET song_count = 0 WHERE uid = ?", (del_uid,))
                 conn.commit()
             finally:
                 conn.close()
@@ -248,24 +257,27 @@ class LibraryDB:
     ) -> None:
         """Keep custom playlists, favorites, and play history pointing at the right song_uid even when Mark IV renumbers network songs."""
         # 1. Re-link custom_playlist_tracks atomically by row id (avoids chain-collision when 90:1->91:2 and 91:2->92:3)
-        fn_to_uid = {
-            (r["filename"] or "").lower(): r["uid"]
-            for r in conn.execute(
-                "SELECT uid, filename FROM songs WHERE source = ? AND filename != ''",
-                (source,),
-            )
-        }
+        filename_uids = defaultdict(list)
+        filenames_by_uid = {}
+        for row in conn.execute("SELECT uid, filename FROM songs WHERE source = ?", (source,)):
+            filename = row["filename"].lower()
+            filenames_by_uid[row["uid"]] = filename
+            if filename:
+                filename_uids[filename].append(row["uid"])
+
         track_rows = conn.execute(
             "SELECT id, song_uid, song_filename, song_source FROM custom_playlist_tracks"
         ).fetchall()
         track_updates: List[tuple[str, int]] = []
         for tr in track_rows:
-            target_uid = None
-            if tr["song_source"] == source and tr["song_filename"]:
-                target_uid = fn_to_uid.get((tr["song_filename"] or "").lower())
-            if not target_uid and uid_migrations and tr["song_uid"] in uid_migrations:
-                target_uid = uid_migrations[tr["song_uid"]]
-            if target_uid and target_uid != tr["song_uid"]:
+            old_uid = tr["song_uid"]
+            filename = tr["song_filename"].lower()
+            target_uid = (uid_migrations or {}).get(old_uid)
+            if not target_uid and tr["song_source"] == source and filename and filenames_by_uid.get(old_uid) != filename:
+                matches = filename_uids.get(filename, [])
+                if len(matches) == 1:
+                    target_uid = matches[0]
+            if target_uid and target_uid != old_uid:
                 track_updates.append((target_uid, tr["id"]))
         if track_updates:
             conn.executemany(
@@ -310,8 +322,11 @@ class LibraryDB:
             """
         )
 
-    def replace_album_songs(self, source: str, album_id: int, songs: List[Dict[str, Any]], primary_artist: str = "", primary_genre: str = "") -> None:
-        if source == "network" and not songs:
+    def replace_album_songs(
+        self, source: str, album_id: int, songs: List[Dict[str, Any]],
+        primary_artist: str = "", primary_genre: str = "", allow_empty_network: bool = False,
+    ) -> None:
+        if source == "network" and not songs and not allow_empty_network:
             # Mark IV HTTPDB transiently returns 0 songs during remake_db; never wipe cached network album songs on an empty response
             return
         album_uid = f"{source}:{album_id}"
@@ -324,7 +339,7 @@ class LibraryDB:
                 has_vault = "on_piano" in song_cols and "vault_filename" in song_cols
 
                 # Snapshot prior metadata by filename so network re-indexing preserves durations, cover art, enriched titles, genres, added_at, vault links, and playlist links
-                prev_by_fn: Dict[str, Dict[str, Any]] = {}
+                prev_by_fn = defaultdict(list)
                 prev_by_uid: Dict[str, Dict[str, Any]] = {}
                 extra_sel = ""
                 if has_artwork:
@@ -333,7 +348,7 @@ class LibraryDB:
                     extra_sel += ", added_at"
                 if has_vault:
                     extra_sel += ", on_piano, vault_filename"
-                select_cols = f"uid, filename, title, artist, primary_genre, genres_json, duration_ms, search_blob{extra_sel}"
+                select_cols = f"uid, album_uid, raw_title, filename, title, artist, primary_genre, genres_json, duration_ms{extra_sel}"
                 for r in conn.execute(
                     f"SELECT {select_cols} FROM songs WHERE source = ? AND (album_uid = ? OR filename != '')",
                     (source, album_uid),
@@ -342,7 +357,7 @@ class LibraryDB:
                     prev_by_uid[rd["uid"]] = rd
                     fn_low = (rd.get("filename") or "").lower()
                     if fn_low:
-                        prev_by_fn[fn_low] = rd
+                        prev_by_fn[fn_low].append(rd)
 
                 hidden_uids = {r["song_uid"] for r in conn.execute("SELECT song_uid FROM hidden_songs")}
                 now_ts = time.time()
@@ -353,7 +368,12 @@ class LibraryDB:
                     if s["uid"] in hidden_uids:
                         continue
                     fn_low = (s.get("filename") or "").lower()
-                    prev = prev_by_fn.get(fn_low) if fn_low else prev_by_uid.get(s["uid"])
+                    prev = prev_by_uid.get(s["uid"])
+                    if fn_low and (not prev or prev["filename"].lower() != fn_low):
+                        same_album = [p for p in prev_by_fn[fn_low] if p["album_uid"] == album_uid]
+                        archived = [p for p in prev_by_fn[fn_low] if p.get("on_piano") == 0]
+                        matches = same_album or archived
+                        prev = matches[0] if len(matches) == 1 else None
                     duration_ms = s["duration_ms"]
                     title = s["title"]
                     artist = s["artist"]
@@ -378,7 +398,7 @@ class LibraryDB:
                             vault_fn_val = prev["vault_filename"]
                         # Preserve enriched YouTube/curated title, artist & genre on network re-syncs
                         if source == "network" and (prev.get("artwork_url") or (prev.get("duration_ms") or 0) > 0 or float(prev.get("added_at") or 0.0) > 0):
-                            if prev.get("title"):
+                            if prev.get("title") and prev["raw_title"] == s["raw_title"]:
                                 title = prev["title"]
                             if prev.get("artist"):
                                 artist = prev["artist"]
@@ -386,8 +406,10 @@ class LibraryDB:
                                 primary_genre_row = prev["primary_genre"]
                                 if prev.get("genres_json"):
                                     genres_json_row = prev["genres_json"]
-                            if prev.get("search_blob"):
-                                search_blob = prev["search_blob"]
+                            search_blob = normalize_search_text(
+                                f"{title} {artist} {s['album_title']} {s['comment']} {s['filename']} {source} "
+                                f"{' '.join(json.loads(genres_json_row))}"
+                            )
                     elif source == "network" and added_at_val <= 0:
                         # Brand-new network song discovered for the first time
                         added_at_val = now_ts
@@ -461,6 +483,20 @@ class LibraryDB:
                 )
                 self._relink_custom_playlist_tracks_conn(conn, source, uid_migrations)
                 conn.commit()
+            finally:
+                conn.close()
+
+    def has_other_network_copies(self, song_uid: str, filename: str) -> bool:
+        with self._lock:
+            conn = self._connect()
+            try:
+                return conn.execute(
+                    """
+                    SELECT 1 FROM songs WHERE source = 'network' AND uid != ?
+                    AND (LOWER(filename) = LOWER(?) OR LOWER(vault_filename) = LOWER(?)) LIMIT 1
+                    """,
+                    (song_uid, filename, filename),
+                ).fetchone() is not None
             finally:
                 conn.close()
 
@@ -579,6 +615,45 @@ class LibraryDB:
                     "favorites_count": favorites_count,
                     "by_source": by_source,
                 }
+            finally:
+                conn.close()
+
+    def list_songs_for_source(self, source: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                favs = {row["song_uid"] for row in conn.execute("SELECT song_uid FROM favorites")}
+                if source == "all":
+                    rows = conn.execute("SELECT * FROM songs WHERE source != 'playlist'")
+                else:
+                    rows = conn.execute("SELECT * FROM songs WHERE source = ?", (source,))
+                return [self._row_to_song(row, favs) for row in rows]
+            finally:
+                conn.close()
+
+    def library_export_rows(self) -> List[sqlite3.Row]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                return conn.execute(
+                    """
+                    SELECT CASE s.source
+                               WHEN 'network' THEN 'From/To PC'
+                               WHEN 'pianosoft' THEN 'PianoSoft'
+                               WHEN 'user' THEN 'User Library'
+                               WHEN 'playlist' THEN 'Piano Playlists'
+                               WHEN 'audio' THEN 'CD / Audio'
+                               WHEN 'demo' THEN 'Demo'
+                               ELSE s.source
+                           END AS source_name,
+                           COALESCE(a.title, s.album_title), s.artist, s.title, s.display_order,
+                           CASE WHEN s.duration_ms > 0 THEN ROUND(s.duration_ms / 1000.0, 1) END,
+                           s.filename
+                    FROM songs s LEFT JOIN albums a ON a.uid = s.album_uid
+                    ORDER BY source_name COLLATE NOCASE, COALESCE(a.title, s.album_title) COLLATE NOCASE,
+                             s.artist COLLATE NOCASE, s.display_order, s.uid
+                    """
+                ).fetchall()
             finally:
                 conn.close()
 
@@ -975,7 +1050,10 @@ class LibraryDB:
             finally:
                 conn.close()
 
-    def create_custom_playlist(self, name: str, description: str = "", color: str = "#10b981") -> Dict[str, Any]:
+    def create_custom_playlist(
+        self, name: str, description: str = "", color: str = "#10b981",
+        song_uids: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
         now = time.time()
         with self._lock:
             conn = self._connect()
@@ -985,7 +1063,11 @@ class LibraryDB:
                     (name.strip() or "Untitled Playlist", description.strip(), color or "#10b981", now, now),
                 )
                 pid = cur.lastrowid
+                if song_uids:
+                    self._insert_playlist_tracks(conn, pid, song_uids, 0, now)
                 conn.commit()
+                if song_uids:
+                    return self.get_custom_playlist(pid)
                 row = conn.execute("SELECT *, 0 as song_count FROM custom_playlists WHERE id = ?", (pid,)).fetchone()
                 return dict(row)
             finally:
@@ -1072,21 +1154,25 @@ class LibraryDB:
                     "SELECT COALESCE(MAX(position), 0) FROM custom_playlist_tracks WHERE playlist_id = ?",
                     (playlist_id,),
                 ).fetchone()[0]
-                pos = max_pos
-                for uid in song_uids:
-                    pos += 1
-                    srow = conn.execute("SELECT filename, source FROM songs WHERE uid = ?", (uid,)).fetchone()
-                    s_fn = srow["filename"] if srow else ""
-                    s_src = srow["source"] if srow else ""
-                    conn.execute(
-                        "INSERT INTO custom_playlist_tracks(playlist_id, song_uid, position, added_at, song_filename, song_source) VALUES(?, ?, ?, ?, ?, ?)",
-                        (playlist_id, uid, pos, now, s_fn, s_src),
-                    )
+                self._insert_playlist_tracks(conn, playlist_id, song_uids, max_pos, now)
                 conn.execute("UPDATE custom_playlists SET updated_at = ? WHERE id = ?", (now, playlist_id))
                 conn.commit()
                 return self.get_custom_playlist(playlist_id)
             finally:
                 conn.close()
+
+    @staticmethod
+    def _insert_playlist_tracks(
+        conn: sqlite3.Connection, playlist_id: int, song_uids: List[str], offset: int, added_at: float,
+    ) -> None:
+        for position, uid in enumerate(song_uids, start=offset + 1):
+            conn.execute(
+                """
+                INSERT INTO custom_playlist_tracks(playlist_id, song_uid, position, added_at, song_filename, song_source)
+                SELECT ?, uid, ?, ?, filename, source FROM songs WHERE uid = ?
+                """,
+                (playlist_id, position, added_at, uid),
+            )
 
     def remove_track_from_custom_playlist(self, playlist_id: int, track_row_id: int) -> Optional[Dict[str, Any]]:
         with self._lock:

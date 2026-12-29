@@ -212,6 +212,8 @@ export default function App() {
   const [deleteConfirmSong, setDeleteConfirmSong] = useState<Song | null>(null)
   const [deletingSong, setDeletingSong] = useState(false)
   const [showCreatePlaylist, setShowCreatePlaylist] = useState(false)
+  const [searchPlaylistSongs, setSearchPlaylistSongs] = useState<Song[]>([])
+  const [libraryRevision, setLibraryRevision] = useState(0)
   const [playPending, setPlayPending] = useState(false)
   const [optimisticSong, setOptimisticSong] = useState<Song | null>(null)
   const [isBrowsingQueue, setIsBrowsingQueue] = useState(false)
@@ -322,6 +324,7 @@ export default function App() {
             setSync(msg.data)
           } else if (msg.type === 'library_updated') {
             setStats(msg.data)
+            setLibraryRevision((revision) => revision + 1)
             refreshHomeAndPlaylists()
           } else if (msg.type === 'youtube_jobs_sync') {
             if (Array.isArray(msg.data)) setYtJobs(msg.data)
@@ -363,21 +366,25 @@ export default function App() {
 
   useEffect(() => {
     const q = searchQuery.trim()
-    if (!q) {
-      setSearchResults(null)
-      return
-    }
+    setSearchResults(null)
+    setSearching(Boolean(q))
+    if (!q) return
+    let active = true
     const timer = window.setTimeout(async () => {
-      setSearching(true)
       try {
         const res = await api.search(q, searchSource, 'all', 75)
-        setSearchResults(res)
+        if (active) setSearchResults(res)
+      } catch {
+        if (active) setSearchResults(null)
       } finally {
-        setSearching(false)
+        if (active) setSearching(false)
       }
     }, 120)
-    return () => window.clearTimeout(timer)
-  }, [searchQuery, searchSource])
+    return () => {
+      active = false
+      window.clearTimeout(timer)
+    }
+  }, [searchQuery, searchSource, libraryRevision])
 
   useEffect(() => {
     if (route.view === 'artists') {
@@ -404,7 +411,7 @@ export default function App() {
         })
         .catch(() => {})
     }
-  }, [route, albumsSource, albumsSort, artistFilter, genreSort, genreSource])
+  }, [route, albumsSource, albumsSort, artistFilter, genreSort, genreSource, libraryRevision])
 
   const handleToggleFavorite = async (song: Song) => {
     const res = await api.toggleFavorite(song.uid)
@@ -1344,7 +1351,7 @@ export default function App() {
                 <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
                   {[
                     { id: 'all', label: 'All' },
-                    { id: 'network', label: 'Network / Added' },
+                    { id: 'network', label: 'From/To PC' },
                     { id: 'pianosoft', label: 'PianoSoft' },
                     { id: 'user', label: 'User' },
                     { id: 'audio', label: 'Audio' },
@@ -1484,13 +1491,22 @@ export default function App() {
                       <h2 className="text-xs font-bold uppercase tracking-wider text-zinc-400 mb-1.5 px-1">
                         Songs ({searchResults.songs.length})
                       </h2>
+                      {searchResults.songs.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setSearchPlaylistSongs(searchResults.songs)}
+                          className="mb-2 px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/15 text-xs font-semibold text-white inline-flex items-center gap-1.5"
+                        >
+                          <Plus size={14} /> Create Playlist from Results
+                        </button>
+                      )}
                       {searchResults.songs.length === 0 ? (
                         <div className="rounded-xl bg-white/[0.03] p-6 text-center text-xs text-zinc-400">
                           No songs matched. Try a different spelling, or add it from YouTube.
                         </div>
                       ) : (
                         <div className="space-y-0.5">
-                          {searchResults.songs.slice(0, 35).map((song) => (
+                          {searchResults.songs.map((song) => (
                             <SongRow
                               key={song.uid}
                               song={song}
@@ -1900,7 +1916,7 @@ export default function App() {
                 <div className="flex gap-1.5 overflow-x-auto pb-0.5">
                   {[
                     { id: 'all', label: 'All' },
-                    { id: 'network', label: 'Curated' },
+                    { id: 'network', label: 'From/To PC' },
                     { id: 'pianosoft', label: 'PianoSoft' },
                     { id: 'user', label: 'User' },
                     { id: 'audio', label: 'Audio' },
@@ -1923,6 +1939,15 @@ export default function App() {
                     </button>
                   ))}
                 </div>
+
+                <button
+                  type="button"
+                  onClick={() => api.playContext({ context_type: 'source', source: route.source || albumsSource, shuffle: true })
+                    .catch((err) => notify(err.message || 'Could not shuffle this source'))}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-white/10 hover:bg-white/15 px-3 py-1.5 text-xs font-semibold text-white"
+                >
+                  <Shuffle size={14} /> Shuffle {route.source && route.source !== 'all' ? sourceLabel(route.source) : 'All Albums'}
+                </button>
 
                 <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-7 gap-2.5">
                   {filteredAlbums
@@ -2537,14 +2562,16 @@ export default function App() {
       )}
 
       {/* Add to Playlist / Create Playlist Modal */}
-      {(playlistModalSong || showCreatePlaylist) && (
+      {(playlistModalSong || showCreatePlaylist || searchPlaylistSongs.length > 0) && (
         <AddToPlaylistModal
           song={playlistModalSong}
           playlists={customPlaylists}
-          createOnly={showCreatePlaylist && !playlistModalSong}
+          createOnly={!playlistModalSong}
+          resultCount={searchPlaylistSongs.length}
           onClose={() => {
             setPlaylistModalSong(null)
             setShowCreatePlaylist(false)
+            setSearchPlaylistSongs([])
           }}
           onAddToExisting={async (playlistId, song) => {
             await api.addSongsToPlaylist(playlistId, [song.uid])
@@ -2553,9 +2580,10 @@ export default function App() {
             notify(`Added "${song.title}" to ${target?.name || 'playlist'}`)
           }}
           onCreateAndAdd={async (name, color, song) => {
-            const pl = await api.createPlaylist(name, '', color, song ? [song.uid] : [])
+            const songUids = song ? [song.uid] : searchPlaylistSongs.map((result) => result.uid)
+            const pl = await api.createPlaylist(name, '', color, songUids)
             await refreshHomeAndPlaylists()
-            notify(song ? `Created "${pl.name}" & added song` : `Created "${pl.name}"`)
+            notify(`Created "${pl.name}"${songUids.length ? ` with ${songUids.length} ${songUids.length === 1 ? "song" : "songs"}` : ''}`)
             if (!song) navigate({ view: 'playlist', playlistId: pl.id })
           }}
         />

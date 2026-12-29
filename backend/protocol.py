@@ -800,7 +800,7 @@ class DisklavierClient:
             pass
         return ok
 
-    async def refresh_network_db(self, wait_timeout: float = 15.0) -> bool:
+    async def refresh_network_db(self, wait_timeout: float = 15.0, *, require_confirmation: bool = False) -> bool:
         """Ask the Disklavier to rescan FromToPC and wait until remake_db finishes."""
         self._ensure_primitives()
         assert self._fileman_event is not None
@@ -810,5 +810,5 @@ class DisklavierClient:
             try:
                 await asyncio.wait_for(self._fileman_event.wait(), timeout=wait_timeout)
             except asyncio.TimeoutError:
-                pass
+                return not require_confirmation
         return ok

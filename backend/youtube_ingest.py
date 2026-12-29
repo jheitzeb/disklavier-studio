@@ -9,13 +9,15 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from .midi_vault import ensure_vault_dir, save_file_to_vault
-from .smb_upload import compute_midi_duration_ms, sanitize_folder_name, upload_midi_file
+from .smb_upload import compute_midi_duration_ms, sanitize_folder_name, sanitize_midi_filename, upload_midi_file
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = Path(os.environ.get("DISKLAVIER_DATA_DIR", str(ROOT_DIR / "data")))
@@ -40,6 +42,28 @@ CURATED_DIR = Path(os.environ.get("CURATED_PIANO_DIR", "")) if os.environ.get("C
 CURATED_JSON = Path(os.environ.get("CURATED_PIANO_JSON", "")) if os.environ.get("CURATED_PIANO_JSON") else Path("/nonexistent-curated.json")
 
 ACTIVE_STATUSES = ("downloading", "separating", "transcribing", "refining", "packaging", "uploading")
+
+
+@contextmanager
+def keep_mac_awake():
+    proc = None
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())])
+        except OSError:
+            pass
+    try:
+        yield
+    finally:
+        if proc is not None:
+            proc.terminate()
+            proc.wait()
+
+
+def conversion_filename(path: Path, job_id: str) -> str:
+    # Leave room for the stable ID and suffix on older Mark IV firmware.
+    stem = sanitize_midi_filename(path.stem.removesuffix("-ym4"))[:-4][:38].rstrip()
+    return f"{stem} - {job_id}-ym4.MID"
 
 
 def resolve_scripts_dir() -> Path:
@@ -426,6 +450,7 @@ class YouTubeIngestManager:
                 job for i, job in enumerate(items)
                 if i < 80 or job["status"] in ("queued",) + ACTIVE_STATUSES
                 or (job["status"] == "failed" and self.local_source(job) is not None)
+                or (job["status"] == "done" and job.get("mac_only"))
             ]
             path = self._jobs_file()
             temp = path.with_suffix(".tmp")
@@ -542,6 +567,7 @@ class YouTubeIngestManager:
         target_folder: str = "YouTube Additions",
         playlist_id: Optional[int] = None,
         source_filename: str = "",
+        mac_only: bool = False,
     ) -> Dict[str, Any]:
         if not is_pipeline_available():
             raise RuntimeError(
@@ -557,6 +583,7 @@ class YouTubeIngestManager:
             "composer": composer.strip(),
             "solo": bool(solo),
             "target_folder": clean_folder,
+            "mac_only": mac_only,
             "playlist_id": playlist_id,
             "status": "queued",
             "stage": "queued",
@@ -591,6 +618,7 @@ class YouTubeIngestManager:
         solo: bool = False,
         target_folder: str = "YouTube Additions",
         playlist_id: Optional[int] = None,
+        mac_only: bool = False,
     ) -> List[Dict[str, Any]]:
         urls = parse_youtube_urls(raw_urls)
         if not urls:
@@ -603,6 +631,7 @@ class YouTubeIngestManager:
                     solo=solo,
                     target_folder=target_folder,
                     playlist_id=playlist_id,
+                    mac_only=mac_only,
                 )
             )
         return created
@@ -684,7 +713,7 @@ class YouTubeIngestManager:
 
     async def cancel_or_delete_job(self, jid: str, remove_from_history: bool = True) -> bool:
         job = self.jobs.get(jid)
-        if not job:
+        if not job or job.get("sending_to_piano"):
             return False
 
         # Case 1: Waiting in queue
@@ -742,7 +771,9 @@ class YouTubeIngestManager:
         removed = 0
         for jid in list(self._order):
             j = self.jobs.get(jid)
-            if j and j.get("status") in ("done", "failed", "cancelled"):
+            if j and j.get("status") in ("done", "failed", "cancelled") and not (
+                j.get("status") == "done" and j.get("mac_only")
+            ):
                 self._remove_local_source(j)
                 self.jobs.pop(jid, None)
                 self._order.remove(jid)
@@ -765,7 +796,8 @@ class YouTubeIngestManager:
                     continue
                 self._active_job_id = jid
                 try:
-                    await self._run_job(jid)
+                    with keep_mac_awake():
+                        await self._run_job(jid)
                 finally:
                     self._active_job_id = None
                     self._active_proc = None
@@ -1015,49 +1047,40 @@ class YouTubeIngestManager:
                 if dur_ms > 0:
                     job["duration_sec"] = int(round(dur_ms / 1000.0))
 
-            # Step 4: Upload straight to Disklavier SMB share (FromToPC/<folder>/)
-            job["status"] = "uploading"
-            job["stage"] = "uploading"
-            job["progress"] = 94
-            job["message"] = f"Sending {ym4_path.name} to your Disklavier over Wi-Fi..."
-            self._log(job, job["message"])
-            await self._emit(job)
+            # Save the result before sending it or cleaning up the working files.
+            filename = conversion_filename(ym4_path, jid)
+            job["midi_filename"] = save_file_to_vault(ym4_path, filename)
+            if not job["midi_filename"]:
+                raise RuntimeError("Could not save the converted MIDI to the Mac vault.")
 
-            host = self._get_host()
-            remote_name = ym4_path.name
-            if is_local_file:
-                # Recordings from different cameras or folders often have the same basename.
-                stem = ym4_path.stem.removesuffix("-ym4")[:38]
-                remote_name = f"{stem} - {jid}-ym4.MID"
-            uploaded_fname = await loop.run_in_executor(
-                None, upload_midi_file, host, ym4_path, job["target_folder"], remote_name
-            )
-            job["midi_filename"] = uploaded_fname
-            self._log(job, f"Uploaded to piano folder '{job['target_folder']}/{uploaded_fname}'")
+            if job.get("mac_only"):
+                job["message"] = "Saved on this Mac. Download the MIDI or send it to your piano."
+            else:
+                job["status"] = "uploading"
+                job["stage"] = "uploading"
+                job["progress"] = 94
+                job["message"] = f"Sending {filename} to your Disklavier over Wi-Fi..."
+                self._log(job, job["message"])
+                await self._emit(job)
 
-            # Save a tiny (~18 KB) copy in the Mac MIDI Vault before cleaning up large audio/WAV stems
-            try:
-                save_file_to_vault(ym4_path, uploaded_fname)
-            except Exception:
-                pass
+                uploaded_fname = await asyncio.to_thread(
+                    upload_midi_file, self._get_host(), ym4_path, job["target_folder"], filename
+                )
+                self._log(job, f"Uploaded to piano folder '{job['target_folder']}/{uploaded_fname}'")
+                if self._on_piano_uploaded:
+                    result = await self._on_piano_uploaded(job["target_folder"], uploaded_fname, job)
+                    job["song_uid"] = result.get("song_uid", "")
+                    job["needs_index"] = not bool(job["song_uid"])
 
-            # Step 5: Sync into piano & app library (without interrupting playback if piano is playing)
-            if self._on_piano_uploaded:
-                res = await self._on_piano_uploaded(job["target_folder"], uploaded_fname, job)
-                if isinstance(res, dict):
-                    if res.get("song_uid"):
-                        job["song_uid"] = res["song_uid"]
-                    if res.get("needs_index"):
-                        job["needs_index"] = True
+                if job["needs_index"]:
+                    job["message"] = "Uploaded to piano. Play will finish indexing if needed."
+                else:
+                    job["message"] = f"Ready to play on your Disklavier! ({uploaded_fname})"
 
             self._remove_local_source(job)
             job["status"] = "done"
             job["stage"] = "done"
             job["progress"] = 100
-            if job["needs_index"]:
-                job["message"] = "Uploaded to piano! Tap Play to start now, or it will index automatically once the current song ends."
-            else:
-                job["message"] = f"Ready to play on your Disklavier! ({uploaded_fname})"
             job["finished_at"] = time.time()
             self._log(job, job["message"])
             await self._emit(job)

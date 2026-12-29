@@ -20,6 +20,14 @@ A modern, Spotify-style Mac app and local Wi-Fi controller for **Yamaha Disklavi
 
 ![Disklavier Studio YouTube Processing Queue](docs/screenshot-youtube-queue.png)
 
+## Managing your library
+
+- After changing music in Finder or on the Yamaha remote, stop playback and choose **Piano Studio → Re-Sync Piano Library**. It asks the piano to scan From/To PC and refreshes the library shown in Studio. Cross-library moves or filename changes can require re-adding a track to Studio playlists.
+- **Piano Studio → Export Library CSV** saves a spreadsheet you can open in Numbers. Rows are grouped by piano source, album, and artist.
+- Use **Create Playlist from Results** in Search to save the displayed songs as a Studio playlist. Use the shuffle button inside an album or playlist, or choose a source in Albums and shuffle that source.
+- In **Add Music**, select **Save converted MIDI on this Mac only** to skip the initial piano upload. In **Processing**, choose **Download MIDI** or **Send to Piano**. On the host Mac, choose **Disklavier Studio → Open Mac MIDI Vault in Finder** to see stored MIDI files.
+- The Mac's display and screen saver can run during conversion. Studio keeps the Mac from idling to sleep while a conversion is active. Leave the lid open and use **Command-Q** when you want to quit and optionally put the connected piano in standby.
+
 ## Piano Compatibility
 
 | Model | Status |

@@ -129,7 +129,8 @@ def enforce_piano_cache_limit(
         if len(evicted_titles) >= need_evict:
             break
         fn = (song.get("filename") or "").strip()
-        if not fn:
+        if not fn or db.has_other_network_copies(song["uid"], fn):
+            # Older imports may share one flat vault filename across different albums.
             continue
 
         # 1. Verify safe copy exists in Mac MIDI vault before touching the piano

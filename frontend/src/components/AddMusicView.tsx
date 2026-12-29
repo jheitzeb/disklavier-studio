@@ -36,6 +36,7 @@ interface UploadResult {
   uploaded_count: number
   folder: string
   indexed: boolean
+  mac_only?: boolean
   needs_stop: boolean
   message: string
   songs: Song[]
@@ -49,6 +50,13 @@ const MEDIA_FORMATS = [
 ]
 const FILE_FORMATS = ['.mid', '.midi', '.zip', ...MEDIA_FORMATS]
 const extension = (name: string) => name.slice(name.lastIndexOf('.')).toLowerCase()
+
+function albumFolder(album: string, artist: string, fallback: string) {
+  const name = album.trim() || fallback
+  const performer = artist.trim()
+  if (!performer || name.toLowerCase().endsWith(` - ${performer.toLowerCase()}`)) return name
+  return `${name.slice(0, Math.max(1, 61 - performer.length)).trim()} - ${performer}`
+}
 
 export const AddMusicView: React.FC<AddMusicViewProps> = ({
   playlists,
@@ -68,6 +76,8 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
   // Upload & Path shared options
   const [existingFolders, setExistingFolders] = useState<string[]>([])
   const [folderName, setFolderName] = useState('Uploaded Songs')
+  const [albumArtist, setAlbumArtist] = useState('')
+  const [macOnly, setMacOnly] = useState(false)
   const [playlistMode, setPlaylistMode] = useState<'none' | 'existing' | 'new'>('none')
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string>('')
   const [newPlaylistName, setNewPlaylistName] = useState('')
@@ -94,6 +104,8 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
   const ytInstalling = installState?.status === 'installing'
   const hasMediaFiles = selectedFiles.some((file) => MEDIA_FORMATS.includes(extension(file.name)))
   const [ytUrl, setYtUrl] = useState('')
+  const [ytFolderName, setYtFolderName] = useState('')
+  const [ytMacOnly, setYtMacOnly] = useState(false)
   const [ytTitle, setYtTitle] = useState('')
   const [ytArtist, setYtArtist] = useState('')
   const [ytComposer, setYtComposer] = useState('')
@@ -170,7 +182,8 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
       for (const f of selectedFiles) {
         form.append('files', f, f.name)
       }
-      form.append('folder_name', folderName.trim() || 'Uploaded Songs')
+      form.append('folder_name', albumFolder(folderName, albumArtist, 'Uploaded Songs'))
+      form.append('mac_only', String(macOnly && hasMediaFiles))
       if (playlistMode === 'existing' && selectedPlaylistId) {
         form.append('playlist_id', selectedPlaylistId)
       } else if (playlistMode === 'new' && newPlaylistName.trim()) {
@@ -202,7 +215,8 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           path: localPath.trim(),
-          folder_name: folderName.trim() || 'Uploaded Songs',
+          folder_name: albumFolder(folderName, albumArtist, 'Uploaded Songs'),
+          mac_only: macOnly,
           playlist_id: playlistMode === 'existing' && selectedPlaylistId ? Number(selectedPlaylistId) : null,
           create_playlist_name: playlistMode === 'new' ? newPlaylistName.trim() : '',
           stop_to_index: stopToIndex,
@@ -279,6 +293,8 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
           artist: ytArtist.trim(),
           composer: ytComposer.trim(),
           solo: ytSolo,
+          folder_name: ytFolderName.trim() ? albumFolder(ytFolderName, ytArtist, 'YouTube Additions') : 'YouTube Additions',
+          mac_only: ytMacOnly,
           playlist_id: ytExtraPlaylistId ? Number(ytExtraPlaylistId) : null,
         }),
       })
@@ -304,15 +320,16 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
     }
   }
 
-  const DestinationControls = () => (
+  const renderDestinationControls = () => (
     <div className="space-y-3 pt-1">
       {/* Piano Album / Folder destination */}
       <div>
         <label className="block text-[11px] font-semibold uppercase tracking-wider text-zinc-400 mb-1">
-          Album / Folder on Piano
+          Piano Album / Folder
         </label>
         <input
           type="text"
+          aria-label="Piano album or folder"
           value={folderName}
           onChange={(e) => setFolderName(e.target.value)}
           placeholder="e.g. Uploaded Songs, Holiday Midis..."
@@ -324,7 +341,10 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
               <button
                 key={f}
                 type="button"
-                onClick={() => setFolderName(f)}
+                onClick={() => {
+                  setFolderName(f)
+                  setAlbumArtist('')
+                }}
                 className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium transition-colors ${
                   folderName === f ? 'bg-emerald-500 text-zinc-950 font-semibold' : 'bg-white/8 text-zinc-300 hover:bg-white/14'
                 }`}
@@ -335,6 +355,26 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
           </div>
         )}
       </div>
+
+      <label className="block text-xs text-zinc-300">
+        Album artist (optional)
+        <input
+          type="text"
+          value={albumArtist}
+          onChange={(e) => setAlbumArtist(e.target.value)}
+          placeholder="Adds the artist after the album name"
+          className="mt-1 w-full px-3 py-2 rounded-lg bg-[#1c1c1e] border border-white/10 text-sm text-white"
+        />
+      </label>
+      {(tab === 'path' || hasMediaFiles) && (
+        <label className="flex items-center gap-2 text-xs text-zinc-300">
+          <input type="checkbox" checked={macOnly} onChange={(e) => setMacOnly(e.target.checked)} className="accent-emerald-500" />
+          Save converted MIDI on this Mac only
+        </label>
+      )}
+      {macOnly && (
+        <p className="text-xs text-zinc-400">Find the MIDI in Processing. You can download it or send it to the piano later.</p>
+      )}
 
       {/* Optional auto-add to Playlist */}
       <div>
@@ -386,7 +426,7 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
         )}
       </div>
 
-      {pianoPlaying && (
+      {pianoPlaying && !macOnly && (
         <label className="flex items-start gap-2 text-xs text-zinc-300 cursor-pointer bg-amber-500/10 border border-amber-500/20 rounded-lg p-2.5">
           <input
             type="checkbox"
@@ -405,7 +445,7 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
   return (
     <div className="space-y-4 pb-8 max-w-2xl">
       <div>
-        <h1 className="text-xl sm:text-2xl font-extrabold text-white">Add Music to Piano</h1>
+        <h1 className="text-xl sm:text-2xl font-extrabold text-white">Add Music</h1>
         <p className="text-xs text-zinc-400 mt-0.5">
           Add MIDI directly or transcribe piano from audio, video, or a YouTube link.
         </p>
@@ -552,7 +592,7 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
             </div>
           )}
 
-          <DestinationControls />
+          {renderDestinationControls()}
 
           <button
             type="submit"
@@ -585,7 +625,7 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
             </p>
           </div>
 
-          <DestinationControls />
+          {renderDestinationControls()}
 
           <button
             type="submit"
@@ -593,7 +633,7 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
             className="w-full py-2.5 rounded-full bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-zinc-950 font-bold text-sm flex items-center justify-center gap-2"
           >
             {importingPath ? <Loader2 size={16} className="animate-spin" /> : <FolderOpen size={16} />}
-            <span>{importingPath ? 'Importing…' : 'Import to Piano'}</span>
+            <span>{importingPath ? 'Importing…' : macOnly ? 'Convert and Save on Mac' : 'Import to Piano'}</span>
           </button>
         </form>
       )}
@@ -672,6 +712,24 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
               />
             </div>
 
+            <label className="block text-xs text-zinc-300">
+              Piano album or folder (optional)
+              <input
+                type="text"
+                value={ytFolderName}
+                onChange={(e) => setYtFolderName(e.target.value)}
+                placeholder="YouTube Additions"
+                className="mt-1 w-full px-3 py-2 rounded-lg bg-[#1c1c1e] border border-white/10 text-sm text-white"
+              />
+            </label>
+            {ytFolderName.trim() && ytArtist.trim() && (
+              <p className="text-xs text-zinc-400">{albumFolder(ytFolderName, ytArtist, 'YouTube Additions')}</p>
+            )}
+            <label className="flex items-center gap-2 text-xs text-zinc-300">
+              <input type="checkbox" checked={ytMacOnly} onChange={(e) => setYtMacOnly(e.target.checked)} className="accent-emerald-500" />
+              Save converted MIDI on this Mac only
+            </label>
+
             <div className="flex flex-wrap items-center gap-3 text-xs text-zinc-300">
               <label className="inline-flex items-center gap-2 cursor-pointer">
                 <input
@@ -703,7 +761,9 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
               <span className="text-[11px] text-zinc-400">
-                Automatically saved to your <strong className="text-emerald-300">Added from YouTube</strong> playlist.
+                {ytMacOnly
+                  ? 'Find the MIDI in Processing after conversion.'
+                  : <>Automatically saved to your <strong className="text-emerald-300">Added from YouTube</strong> playlist.</>}
               </span>
 
               <div className="flex items-center gap-2">
@@ -794,7 +854,7 @@ export const AddMusicView: React.FC<AddMusicViewProps> = ({
               <div>
                 <div className="text-sm font-bold text-white">{lastResult.message}</div>
                 <div className="text-xs text-zinc-400 mt-0.5">
-                  Piano folder <strong className="text-zinc-200">{lastResult.folder}</strong>
+                  {lastResult.mac_only ? "Saving to this Mac" : <>Piano folder <strong className="text-zinc-200">{lastResult.folder}</strong></>}
                 </div>
               </div>
             </div>

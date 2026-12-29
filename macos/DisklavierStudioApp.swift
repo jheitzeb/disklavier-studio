@@ -2,7 +2,7 @@ import Cocoa
 import Network
 import WebKit
 
-class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     var window: NSWindow!
     var webView: WKWebView!
     var statusItem: NSStatusItem?
@@ -16,7 +16,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
     var venvDir: URL!
     var logsDir: URL!
     let port = 8088
-    var isQuitting = false
+    private var quitPending = false
     var localNetProbe: NWConnection?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -40,8 +40,81 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
         return false
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !quitPending else { return .terminateLater }
+        quitPending = true
+
+        let url = URL(string: "http://127.0.0.1:\(port)/api/status")!
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2)
+        URLSession.shared.dataTask(with: request) { [weak self] data, _, _ in
+            let status = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let piano = status?["state"] as? [String: Any]
+            let canStandby = piano?["authenticated"] as? Bool == true && piano?["power"] as? String == "on"
+            let processing = (status?["processing_count"] as? Int ?? 0) > 0
+
+            DispatchQueue.main.async {
+                guard let self else {
+                    sender.reply(toApplicationShouldTerminate: true)
+                    return
+                }
+                if !canStandby && !processing {
+                    self.finishQuit(sender, quit: true)
+                    return
+                }
+                let alert = NSAlert()
+                alert.messageText = canStandby ? "Put the piano in standby before quitting?" : "Processing is still running"
+                alert.informativeText = processing ? "Quitting will interrupt processing on this Mac." : ""
+                alert.addButton(withTitle: "Cancel")
+                if canStandby { alert.addButton(withTitle: "Standby and Quit") }
+                alert.addButton(withTitle: "Quit")
+                NSApp.activate(ignoringOtherApps: true)
+                let choice = alert.runModal()
+                if choice == .alertFirstButtonReturn {
+                    self.finishQuit(sender, quit: false)
+                } else if canStandby && choice == .alertSecondButtonReturn {
+                    self.sendStandbyBeforeQuit(sender)
+                } else {
+                    self.finishQuit(sender, quit: true)
+                }
+            }
+        }.resume()
+        return .terminateLater
+    }
+
+    private func finishQuit(_ sender: NSApplication, quit: Bool) {
+        quitPending = false
+        sender.reply(toApplicationShouldTerminate: quit)
+    }
+
+    private func sendStandbyBeforeQuit(_ sender: NSApplication) {
+        let url = URL(string: "http://127.0.0.1:\(port)/api/control/power")!
+        var request = URLRequest(url: url, timeoutInterval: 5)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data(#"{"mode":"standby"}"#.utf8)
+        URLSession.shared.dataTask(with: request) { [weak self] data, _, _ in
+            let response = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let sent = response?["ok"] as? Bool == true
+            DispatchQueue.main.async {
+                guard let self else {
+                    sender.reply(toApplicationShouldTerminate: sent)
+                    return
+                }
+                if !sent {
+                    let alert = NSAlert()
+                    alert.messageText = "The standby command could not be sent"
+                    alert.informativeText = "Check the piano connection or quit with the piano on."
+                    alert.addButton(withTitle: "Cancel")
+                    alert.addButton(withTitle: "Quit")
+                    self.finishQuit(sender, quit: alert.runModal() == .alertSecondButtonReturn)
+                } else {
+                    self.finishQuit(sender, quit: true)
+                }
+            }
+        }.resume()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
-        isQuitting = true
         stopCaffeinate()
         stopServerProcess()
     }
@@ -135,6 +208,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "Open in Safari", action: #selector(openInBrowser), keyEquivalent: "b")
+        appMenu.addItem(withTitle: "Open Mac MIDI Vault in Finder", action: #selector(openMIDIVault), keyEquivalent: "")
         appMenu.addItem(withTitle: "Reload", action: #selector(reloadWebView), keyEquivalent: "r")
         let awakeAppItem = NSMenuItem(title: "Keep Mac Awake on Power (Phones/iPads)", action: #selector(toggleKeepAwake), keyEquivalent: "")
         appMenu.addItem(awakeAppItem)
@@ -179,6 +253,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
         }
         let menu = NSMenu()
         menu.addItem(withTitle: "Show Disklavier Studio", action: #selector(showMainWindow), keyEquivalent: "")
+        menu.addItem(withTitle: "Open Mac MIDI Vault in Finder", action: #selector(openMIDIVault), keyEquivalent: "")
         menu.addItem(withTitle: "Open in Safari", action: #selector(openInBrowser), keyEquivalent: "")
         menu.addItem(withTitle: "Restart Piano Server", action: #selector(restartServer), keyEquivalent: "")
         let awakeStatusItem = NSMenuItem(title: "Keep Mac Awake on Power (Phones/iPads)", action: #selector(toggleKeepAwake), keyEquivalent: "")
@@ -505,6 +580,47 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
         completionHandler(alert.runModal() == .alertFirstButtonReturn)
     }
 
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse,
+        decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+    ) {
+        let response = navigationResponse.response as? HTTPURLResponse
+        let disposition = response?.value(forHTTPHeaderField: "Content-Disposition")?.lowercased()
+        decisionHandler(disposition?.hasPrefix("attachment") == true ? .download : .allow)
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func download(
+        _ download: WKDownload,
+        decideDestinationUsing response: URLResponse,
+        suggestedFilename: String,
+        completionHandler: @escaping (URL?) -> Void
+    ) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = suggestedFilename
+        panel.beginSheetModal(for: window) { result in
+            completionHandler(result == .OK ? panel.url : nil)
+        }
+    }
+
+    @objc func openMIDIVault() {
+        let folder = dataDir.appendingPathComponent("midi_vault", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(folder)
+        } catch {
+            NSAlert(error: error).runModal()
+        }
+    }
+
     @objc func showMainWindow() {
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -542,9 +658,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
     }
 
     @objc func quitApp() {
-        isQuitting = true
-        stopCaffeinate()
-        stopServerProcess()
         NSApp.terminate(nil)
     }
 }

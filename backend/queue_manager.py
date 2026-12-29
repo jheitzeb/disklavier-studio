@@ -317,25 +317,20 @@ class QueueManager:
         if seq != self._load_seq:
             return False
 
-        # 3. Live-verify network songs (2.5s cap for on-piano songs; 18s cap if restoring an archived vault song)
         if self._verify_song_fn and song.get("source") == "network":
-            verify_timeout = 18.0 if song.get("on_piano", 1) == 0 else 2.5
+            verify_timeout = 40.0 if song.get("on_piano", 1) == 0 else 12.0
             try:
                 verified = await asyncio.wait_for(self._verify_song_fn(song), timeout=verify_timeout)
-                if seq != self._load_seq:
-                    return False
-                if verified:
-                    song.update(
-                        {
-                            "uid": verified["uid"],
-                            "album_id": verified["album_id"],
-                            "album_uid": verified["album_uid"],
-                            "song_id": verified["song_id"],
-                            "display_order": verified["display_order"],
-                        }
-                    )
-            except Exception:
-                pass
+            except (TimeoutError, RuntimeError) as exc:
+                if seq == self._load_seq:
+                    self.piano.state.playback_status = "stop"
+                    self.piano.state.last_error = str(exc) or "The piano did not confirm the track. Try re-syncing the library."
+                    await self.piano._emit_state()
+                return False
+            if seq != self._load_seq:
+                return False
+            for key in ("uid", "album_id", "album_uid", "song_id", "display_order"):
+                song[key] = verified[key]
 
         if seq != self._load_seq:
             return False

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
 import time
 import urllib.parse
 import urllib.request
@@ -39,14 +38,16 @@ def _http_get(host: str, path: str, timeout: float = 15.0) -> str:
 
 def fetch_albums_for_source(host: str, source: str) -> List[Dict[str, Any]]:
     raw = _http_get(host, f"/db_access/getAlbumInfoByOrder.php/?src={source}_album&order=1&count=9999", timeout=15.0)
-    if not raw or "result_cnt=" not in raw:
-        return []
     qs = urllib.parse.parse_qs(raw, keep_blank_values=True)
-    cnt = _parse_int(qs.get("result_cnt", ["0"])[0])
+    cnt = _parse_int(qs.get("result_cnt", [""])[0], -1)
+    if not 0 <= cnt <= 9999:
+        raise ValueError("The piano returned an invalid library response")
     albums: List[Dict[str, Any]] = []
     for i in range(1, cnt + 1):
-        aid = _parse_int(qs.get(f"nAId{i}", ["0"])[0])
-        if aid <= 0:
+        aid = _parse_int(qs.get(f"nAId{i}", [""])[0], -1)
+        if aid < 0:
+            raise ValueError("The piano returned an invalid album ID")
+        if aid == 0:
             continue
         raw_title = qs.get(f"nTitle{i}", [""])[0]
         title = clean_album_title(raw_title)
@@ -73,6 +74,8 @@ def fetch_albums_for_source(host: str, source: str) -> List[Dict[str, Any]]:
                 "last_played": last_played,
             }
         )
+    if cnt and not albums:
+        raise ValueError("The piano did not return any usable album IDs")
     return albums
 
 
@@ -82,10 +85,10 @@ def fetch_songs_for_album(host: str, source: str, album_id: int, album_title: st
         f"/db_access/getSongInfoByOrder.php/?src={source}_song&a_id={album_id}&order=1&count=9999",
         timeout=20.0,
     )
-    if not raw or "result_cnt=" not in raw:
-        return []
     qs = urllib.parse.parse_qs(raw, keep_blank_values=True)
-    cnt = _parse_int(qs.get("result_cnt", ["0"])[0])
+    cnt = _parse_int(qs.get("result_cnt", [""])[0], -1)
+    if not 0 <= cnt <= 9999:
+        raise ValueError("The piano returned an invalid library response")
     songs: List[Dict[str, Any]] = []
     for i in range(1, cnt + 1):
         sid = _parse_int(qs.get(f"nSid{i}", ["0"])[0])
@@ -162,10 +165,13 @@ class LibrarySyncManager:
     def is_running(self) -> bool:
         return self._task is not None and not self._task.done()
 
-    async def start_sync(self, host: str, force_all: bool = False) -> bool:
+    async def start_sync(
+        self, host: str, force_all: bool = False,
+        refresh_network: Optional[Callable[[], Awaitable[bool]]] = None,
+    ) -> bool:
         if self.is_running():
             return False
-        self._task = asyncio.create_task(self._run_sync(host, force_all=force_all))
+        self._task = asyncio.create_task(self._run_sync(host, force_all=force_all, refresh_network=refresh_network))
         return True
 
     async def sync_single_album(self, host: str, source: str, album_id: int) -> List[Dict[str, Any]]:
@@ -205,7 +211,10 @@ class LibrarySyncManager:
             except Exception:
                 pass
 
-    async def _run_sync(self, host: str, force_all: bool = False) -> None:
+    async def _run_sync(
+        self, host: str, force_all: bool = False,
+        refresh_network: Optional[Callable[[], Awaitable[bool]]] = None,
+    ) -> None:
         self.status.update(
             {
                 "running": True,
@@ -222,23 +231,37 @@ class LibrarySyncManager:
 
         loop = asyncio.get_running_loop()
         try:
-            # Step 1: Fetch all album headers quickly (6 requests)
+            errors: List[str] = []
+            network_ready = not force_all
+            if refresh_network:
+                self.status["current_source"] = "network"
+                await self._emit()
+                try:
+                    network_ready = await refresh_network()
+                except Exception:
+                    network_ready = False
+                if not network_ready:
+                    errors.append("The piano did not confirm the From/To PC rescan")
+
             work_items: List[tuple[str, int, str, int]] = []
             for src in SOURCES:
+                if src == "network" and not network_ready:
+                    continue
                 self.status["current_source"] = src
                 await self._emit()
                 try:
                     albums = await loop.run_in_executor(None, fetch_albums_for_source, host, src)
-                    self.db.upsert_albums(src, albums)
-                except Exception as exc:
-                    self.status["error"] = f"Error reading {src} albums: {exc}"
-                    continue
-
-            # Determine which albums need song syncing
-            all_albums = self.db.list_albums(limit=5000)
-            for a in all_albums:
-                if force_all or not a["songs_synced"]:
-                    work_items.append((a["source"], a["album_id"], a["title"], a["song_count"]))
+                    self.db.upsert_albums(src, albums, allow_delete=force_all or src != "network", allow_empty=force_all)
+                    unsynced = {
+                        album["album_id"] for album in self.db.list_albums(source=src, limit=9999)
+                        if not album["songs_synced"]
+                    } if not force_all else set()
+                    work_items.extend(
+                        (src, album["album_id"], album["title"], album["song_count"])
+                        for album in albums if force_all or album["album_id"] in unsynced
+                    )
+                except Exception:
+                    errors.append(f"Could not read {src} albums")
 
             # Prioritize network, audio, playlist, pianosoft, user, demo so popular sources load first
             priority = {"network": 0, "audio": 1, "playlist": 2, "pianosoft": 3, "user": 4, "demo": 5}
@@ -251,15 +274,17 @@ class LibrarySyncManager:
 
             # Step 2: Fetch songs sequentially (Apache 1.3 + PG 7.3 on Mark IV is ~6x faster without concurrency contention)
             last_emit = 0.0
-            for src, aid, title, _ in work_items:
+            for src, aid, title, expected_count in work_items:
                 try:
                     songs = await loop.run_in_executor(None, fetch_songs_for_album, host, src, aid, title)
                     album_rec = self.db.get_album(src, aid)
                     pa, pg = self._infer_album_rollup(songs, album_rec)
-                    self.db.replace_album_songs(src, aid, songs, pa, pg)
+                    if not songs and expected_count:
+                        raise ValueError("The piano returned no songs for a nonempty album")
+                    self.db.replace_album_songs(src, aid, songs, pa, pg, allow_empty_network=force_all)
                     self.status["songs_synced"] += len(songs)
                 except Exception:
-                    pass
+                    errors.append(f"Could not read {title}")
                 finally:
                     self.status["albums_done"] += 1
                     self.status["current_source"] = src
@@ -269,6 +294,8 @@ class LibrarySyncManager:
                         await self._emit()
 
             self.status["phase"] = "done"
+            if errors:
+                self.status["error"] = ". ".join(errors[:2]) + (f" and {len(errors) - 2} more" if len(errors) > 2 else "") + "."
             self.status["running"] = False
             self.status["finished_at"] = time.time()
             await self._emit()

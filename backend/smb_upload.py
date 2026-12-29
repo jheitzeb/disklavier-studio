@@ -244,81 +244,39 @@ def upload_midi_batch(host: str, items: List[tuple[str, bytes]], remote_folder: 
         conn.close()
 
 
-def download_remote_midi_bytes(host: str, filename: str, folder_hint: str = "") -> Optional[bytes]:
-    """Download a MIDI file's bytes from the Disklavier FromToPC SMB share (used before smart cache eviction)."""
-    target_low = (filename or "").strip().lower()
-    if not target_low or not host:
+def _find_remote_midi(conn: SMBConnection, filename: str, folder: str) -> str:
+    # Use the selected piano folder only. Other albums can have the same filename.
+    directory = "/" + folder.strip().strip("/")
+    for entry in conn.listPath(SHARE_NAME, directory):
+        if not entry.isDirectory and entry.filename.lower() == filename.lower():
+            return f"{directory.rstrip('/')}/{entry.filename}"
+    return ""
+
+
+def download_remote_midi_bytes(host: str, filename: str, folder: str = "") -> Optional[bytes]:
+    if not filename or not host:
         return None
     conn = _open_smb(host)
     try:
-        dirs_to_check: List[str] = []
-        hint = (folder_hint or "").strip().strip("/")
-        if hint:
-            dirs_to_check.append(f"/{hint}")
-        dirs_to_check.append("/")
-        try:
-            for entry in conn.listPath(SHARE_NAME, "/"):
-                if entry.isDirectory and not entry.filename.startswith("."):
-                    dpath = f"/{entry.filename}"
-                    if dpath not in dirs_to_check:
-                        dirs_to_check.append(dpath)
-        except Exception:
-            pass
-
-        for dpath in dirs_to_check:
-            try:
-                entries = conn.listPath(SHARE_NAME, dpath)
-            except Exception:
-                continue
-            for e in entries:
-                if e.isDirectory or e.filename.startswith("."):
-                    continue
-                if e.filename.lower() == target_low:
-                    full_path = f"/{e.filename}" if dpath == "/" else f"{dpath}/{e.filename}"
-                    buf = io.BytesIO()
-                    conn.retrieveFile(SHARE_NAME, full_path, buf)
-                    return buf.getvalue()
-        return None
+        path = _find_remote_midi(conn, filename, folder)
+        if not path:
+            return None
+        buf = io.BytesIO()
+        conn.retrieveFile(SHARE_NAME, path, buf)
+        return buf.getvalue()
     finally:
         conn.close()
 
 
-def delete_remote_midi_file(host: str, filename: str, folder_hint: str = "") -> str:
-    """Locate and permanently delete a MIDI file from the Disklavier FromToPC SMB share.
-    Returns the deleted remote path (e.g. '/YouTube Additions/Song.MID') or '' if not found."""
-    target_low = (filename or "").strip().lower()
-    if not target_low or not host:
+def delete_remote_midi_file(host: str, filename: str, folder: str = "") -> str:
+    if not filename or not host:
         return ""
     conn = _open_smb(host)
     try:
-        # 1. Check folder hint first (most common case: album_title matches folder name)
-        dirs_to_check: List[str] = []
-        hint = (folder_hint or "").strip().strip("/")
-        if hint:
-            dirs_to_check.append(f"/{hint}")
-        dirs_to_check.append("/")
-        try:
-            for entry in conn.listPath(SHARE_NAME, "/"):
-                if entry.isDirectory and not entry.filename.startswith("."):
-                    dpath = f"/{entry.filename}"
-                    if dpath not in dirs_to_check:
-                        dirs_to_check.append(dpath)
-        except Exception:
-            pass
-
-        for dpath in dirs_to_check:
-            try:
-                entries = conn.listPath(SHARE_NAME, dpath)
-            except Exception:
-                continue
-            for e in entries:
-                if e.isDirectory or e.filename.startswith("."):
-                    continue
-                if e.filename.lower() == target_low:
-                    full_path = f"/{e.filename}" if dpath == "/" else f"{dpath}/{e.filename}"
-                    conn.deleteFiles(SHARE_NAME, full_path)
-                    return full_path
-        return ""
+        path = _find_remote_midi(conn, filename, folder)
+        if path:
+            conn.deleteFiles(SHARE_NAME, path)
+        return path
     finally:
         conn.close()
 

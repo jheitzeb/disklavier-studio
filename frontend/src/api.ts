@@ -153,7 +153,7 @@ export const api = {
 
   playSong: (song_uid: string) => request('/api/play/song', { method: 'POST', body: JSON.stringify({ song_uid }) }),
   playContext: (payload: {
-    context_type: 'album' | 'custom_playlist' | 'artist' | 'genre' | 'favorites'
+    context_type: 'album' | 'custom_playlist' | 'artist' | 'genre' | 'favorites' | 'source'
     source?: string
     album_id?: number
     playlist_id?: number
@@ -207,7 +207,7 @@ export function sourceLabel(source: string): string {
     user: 'User Library',
     playlist: 'Piano Playlist',
     audio: 'CD / Audio',
-    network: 'Network',
+    network: 'From/To PC',
     demo: 'Demo',
   }
   return map[source] || source

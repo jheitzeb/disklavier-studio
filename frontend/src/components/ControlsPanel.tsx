@@ -625,32 +625,43 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
             Auto-rescan is built in: if the piano&apos;s IP changes or your Mac wakes from sleep, Disklavier Studio automatically scans your Wi-Fi and reconnects.
           </p>
 
-          <div className="pt-2 border-t border-white/10 flex items-center justify-between gap-3">
-            <div className="text-xs text-zinc-400">
-              <div className="text-zinc-200 font-semibold">
-                {stats.total_songs.toLocaleString()} songs across {stats.total_albums.toLocaleString()} albums
-              </div>
-              {sync.running ? (
-                <div className="text-emerald-400 mt-0.5">
-                  Syncing {sync.albums_done}/{sync.albums_total} albums ({sync.songs_synced.toLocaleString()} songs)...
-                </div>
-              ) : (
-                <div className="mt-0.5">Cached locally for instant fuzzy search</div>
-              )}
+          <div className="pt-3 border-t border-white/10 space-y-2">
+            <div className="text-xs text-zinc-300">
+              {stats.total_songs.toLocaleString()} songs across {stats.total_albums.toLocaleString()} albums
             </div>
-
-            <button
-              type="button"
-              disabled={sync.running}
-              onClick={async () => {
-                await api.triggerSync(true)
-                onNotify('Started full library re-sync from your Disklavier')
-              }}
-              className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 disabled:opacity-40 text-xs font-semibold text-white flex items-center gap-1.5 shrink-0"
-            >
-              <RefreshCw size={14} className={sync.running ? 'animate-spin' : ''} />
-              <span>Re-Sync</span>
-            </button>
+            {sync.running && (
+              <div role="status" className="text-xs text-emerald-400">
+                {sync.phase === 'albums' ? 'Reading piano libraries...' : `Syncing ${sync.albums_done}/${sync.albums_total} albums...`}
+              </div>
+            )}
+            {!sync.running && sync.error && <p role="status" className="text-xs text-amber-300">{sync.error}</p>}
+            <p className="text-xs text-zinc-400">
+              Re-scan From/To PC and refresh your library after adding, moving, renaming, or deleting music. Stop playback first.
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={sync.running}
+                onClick={async () => {
+                  try {
+                    const result = await api.triggerSync(true)
+                    onNotify(result.started ? 'Refreshing piano library' : 'A library sync is already running')
+                  } catch (err) {
+                    onNotify(err instanceof Error ? err.message : 'Could not refresh piano library')
+                  }
+                }}
+                className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 disabled:opacity-40 text-xs font-semibold text-white flex items-center gap-1.5"
+              >
+                <RefreshCw size={14} className={sync.running ? 'animate-spin' : ''} />
+                Re-Sync Piano Library
+              </button>
+              <a
+                href="/api/library/export.csv"
+                className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-semibold text-white flex items-center gap-1.5"
+              >
+                <Download size={14} /> Export Library CSV
+              </a>
+            </div>
           </div>
         </div>
       </div>
@@ -668,6 +679,9 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
             </span>
           </div>
 
+          <p className="text-xs text-zinc-400">
+            Converted MIDI is backed up on the host Mac. Open the Mac MIDI Vault from the Disklavier Studio menu to see the files in Finder.
+          </p>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
             <div className="rounded-xl bg-white/[0.04] border border-white/8 p-3 space-y-1.5">
               <div className="text-zinc-400">Active on Piano (FromToPC)</div>
